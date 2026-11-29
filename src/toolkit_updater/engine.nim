@@ -158,6 +158,27 @@ proc pruneEmpty(dir, stopAt: string) =
 proc inProgressPath(root: string, item: Item): string =
   cacheDir(root) / cacheBase(item.name) & ".inprogress"
 
+proc pendingRun(root: string, item: Item, st: State, cleanUp: bool): (bool, string, string) =
+  ## An earlier run for this item that stopped halfway: (found, folder,
+  ## version). A marker for exactly what state already records is a
+  ## leftover of a finished run; it is ignored (and removed if `cleanUp`).
+  let marker = inProgressPath(root, item)
+  if not fileExists(marker): return (false, "", "")
+  let j = try: parseFile(marker) except CatchableError: newJObject()
+  let dir = j{"dir"}.getStr
+  let version = j{"version"}.getStr
+  let cur = st.getOrDefault(item.name)
+  if dir.len > 0 and samePath(dir, cur.file) and version == cur.version:
+    if cleanUp:
+      try: removeFile(marker) except OSError: discard
+    return (false, "", "")
+  (true, dir, version)
+
+proc stoppedHalfway(rel, version: string): ref SourceError =
+  newException(SourceError, "an earlier update of " & rel & " stopped halfway, and now " &
+    "version " & version & " is due. To be safe, move any files of yours (including " &
+    "*.before-update copies) out of that folder, delete it, and run update again")
+
 proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
                  version, sourceHash: string, now: int64, notes: var seq[string],
                  unpacker: Unpacker) =
@@ -179,13 +200,11 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
   let ownFolder = samePath(cur.file, rel)
   # An earlier run for this item stopped halfway?
   let marker = inProgressPath(root, item)
-  if fileExists(marker):
-    let j = try: parseFile(marker) except CatchableError: newJObject()
-    if not samePath(j{"dir"}.getStr, rel) or j{"version"}.getStr != version:
-      raise newException(SourceError, "an earlier update of " & j{"dir"}.getStr & " to " &
-        j{"version"}.getStr & " stopped halfway, and now version " & version & " is due. " &
-        "To be safe, move any files of yours out of that folder, delete it, delete " &
-        marker & ", and run update again")
+  let (pending, pendingDir, pendingVersion) = pendingRun(root, item, st, cleanUp = true)
+  if pending and (not samePath(pendingDir, rel) or pendingVersion != version):
+    if fileExists(marker) and pendingDir.len > 0 and not samePath(pendingDir, rel):
+      raise stoppedHalfway(pendingDir, version)
+    raise stoppedHalfway(rel, version)
   let stage = cacheDir(root) / cacheBase(item.name) & ".new"
   if symlinkExists(stage): removeFile(stage)
   removeDir(stage)
@@ -223,6 +242,9 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
           (dirExists(full) and k in newDirs) or
           (fileExists(full) and k in newHash and sha256File(full) == newHash[k]))
         if not ok:
+          if cur.file.len > 0 and pathKey(cur.file).startsWith(pathKey(rel) & "/"):
+            raise newException(SourceError, rel & " still holds this item's old download " &
+              cur.file & "; delete it (and anything else in that folder) first")
           raise newException(SourceError, rel & " already has files that aren't this " &
             "item's; empty or move that folder first")
     # Check every path before moving anything, so a refusal leaves the
@@ -237,12 +259,16 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
       fileExists(path) and not symlinkExists(path) and key in before and
         sha256File(path) == before[key]
     proc onlyOurs(dir, keyPrefix: string): bool =
-      ## A folder holding nothing but unchanged files this item installed.
+      ## A folder holding nothing but unchanged files and folders this item
+      ## installed (an empty folder of yours makes it not ours).
+      if pathKey(keyPrefix) notin beforeDirs: return false
       for f in walkDirRec(dir, yieldFilter = {pcFile, pcLinkToFile, pcDir, pcLinkToDir},
                           relative = true):
         let full = dir / f
+        let key = pathKey(keyPrefix & "/" & f)
         if symlinkExists(full): return false
-        if fileExists(full) and not ours(full, pathKey(keyPrefix & "/" & f)): return false
+        if dirExists(full) and key notin beforeDirs: return false
+        if fileExists(full) and not ours(full, key): return false
       true
     proc clear(dir: string) =
       ## Removes a folder that `onlyOurs` approved: files first, then folders.
@@ -255,38 +281,54 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
     createDir(cacheDir(root))
     writeFile(marker, $(%*{"dir": rel, "version": version}))
     syncFile(marker)
+    syncDir(cacheDir(root))
     var aside, keptEdited: seq[string]
-    createDir(dest)
-    # 1. Put each new file in place.
-    for (r, h) in shipped:
-      var p = dest
-      var sub = ""
-      for part in r.split('/')[0 ..< ^1]:
-        p = p / part
-        sub = if sub.len == 0: part else: sub & "/" & part
-        if fileExists(p):
-          if ours(p, pathKey(sub)): removeFile(p)
-          else: aside.add moveAside(p, dest, reserved)
-        if not dirExists(p): createDir(p)
-      let target = dest / r
-      if dirExists(target):
-        if onlyOurs(target, r): clear(target)
-        else: aside.add moveAside(target, dest, reserved)
-      elif fileExists(target):
-        if sha256File(target) == h: continue # already this version
-        if not ours(target, pathKey(r)): # added, edited or damaged
-          aside.add moveAside(target, dest, reserved)
-      moveFile(stage / r, target)
-    # 2. Remove files only the previous version shipped, if still unchanged.
-    for (r, h) in cur.files:
-      if not ownFolder or pathKey(r) in newSet or not isSafeRelative(r): continue
-      let t = dest / r
-      if throughSymlink(root, rel & "/" & r) or not fileExists(t): continue
-      if sha256File(t) == h:
-        removeFile(t)
-        pruneEmpty(t.parentDir, dest)
-      else:
-        keptEdited.add r
+    var changed = false # has this run changed anything in the folder yet?
+    try:
+     createDir(dest)
+     # 1. Put each new file in place.
+     for (r, h) in shipped:
+       var p = dest
+       var sub = ""
+       for part in r.split('/')[0 ..< ^1]:
+         p = p / part
+         sub = if sub.len == 0: part else: sub & "/" & part
+         if fileExists(p):
+           if ours(p, pathKey(sub)): removeFile(p)
+           else: aside.add moveAside(p, dest, reserved)
+           changed = true
+         if not dirExists(p): createDir(p)
+       let target = dest / r
+       if dirExists(target):
+         changed = true # clearing may stop partway
+         if onlyOurs(target, r): clear(target)
+         else: aside.add moveAside(target, dest, reserved)
+       elif fileExists(target):
+         if sha256File(target) == h: continue # already this version
+         if not ours(target, pathKey(r)): # added, edited or damaged
+           aside.add moveAside(target, dest, reserved)
+           changed = true
+       moveFile(stage / r, target) # a rename: it either happens or changes nothing
+       changed = true
+     # 2. Remove files only the previous version shipped, if still unchanged.
+     for (r, h) in cur.files:
+       if not ownFolder or pathKey(r) in newSet or not isSafeRelative(r): continue
+       let t = dest / r
+       if throughSymlink(root, rel & "/" & r) or not fileExists(t): continue
+       if sha256File(t) == h:
+         removeFile(t)
+         changed = true
+         pruneEmpty(t.parentDir, dest)
+       else:
+         keptEdited.add r
+    except CatchableError as e:
+      # Nothing changed: no need to make a later run stop.
+      if not changed:
+        try: removeFile(marker) except OSError: discard
+      var msg = e.msg
+      if aside.len > 0:
+        msg.add "; kept your copies as: " & aside.mapIt(it.relativePath(root)).join(", ")
+      raise newException(SourceError, msg)
     syncDir(dest)
     st[item.name] = ItemState(version: version, sha256: treeHash(shipped), files: shipped,
                               sourceSha256: sourceHash, file: rel, spec: specOf(item),
@@ -347,7 +389,12 @@ proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
 proc processItem(root: string, m: Manifest, item: Item, st: var State, http: Http,
                  unpacker: Unpacker, now: int64, opts: Options): Outcome =
   let cur = st.getOrDefault(item.name)
-  let installed = cur.file.len > 0 and existsAt(root / cur.file)
+  # An earlier run that stopped halfway must be finished (or reported), never
+  # skipped or called up to date.
+  let (pending, pendingDir, pendingVersion) =
+    if item.extract == "all": pendingRun(root, item, st, cleanUp = not opts.dryRun)
+    else: (false, "", "")
+  let installed = not pending and cur.file.len > 0 and existsAt(root / cur.file)
   # A last check in the future (wrong clock) or before 1970 counts as stale.
   let age = if cur.lastChecked <= 0 or cur.lastChecked > now: high(int64)
             else: now - cur.lastChecked
@@ -381,6 +428,8 @@ proc processItem(root: string, m: Manifest, item: Item, st: var State, http: Htt
     return Outcome(name: item.name, action: aUpToDate, fromVersion: cur.version,
                    toVersion: r.version)
   if opts.dryRun:
+    if pending and (not samePath(pendingDir, item.dir) or pendingVersion != r.version):
+      raise stoppedHalfway(if pendingDir.len > 0: pendingDir else: item.dir, r.version)
     let rel = targetFile(item, r)
     if rel.len > 0:
       checkOwner(root, st, m, item, rel)
@@ -415,7 +464,8 @@ proc runUpdate*(root: string, m: Manifest, http: Http, now: int64, opts: Options
         return
       # The install is recorded, so an in-progress marker is no longer needed.
       if o.action == aUpdated and fileExists(inProgressPath(root, item)):
-        removeFile(inProgressPath(root, item))
+        try: removeFile(inProgressPath(root, item))
+        except OSError: discard # a leftover for what state records is ignored
   if not found:
     result.add Outcome(name: opts.only, action: aFailed, message: "no such item in the manifest")
 

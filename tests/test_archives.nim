@@ -355,7 +355,7 @@ suite "review fixes (PR 3)":
     let res = runUpdate(root, manifestOf(item("App", "https://e.com/app.zip", "Tools/App", z)),
                         net.http, 2, Options())
     check res[0].action == aFailed
-    check "empty or move" in res[0].message
+    check "old download Tools/App/app.zip" in res[0].message
     check fileExists(root / "Tools/App/app.zip")
   test "OpenSSL 3 checksum lines":
     let h = "e".repeat(64)
@@ -641,3 +641,80 @@ suite "review fixes (PR 3, round 4)":
                         net.http, 2, Options())
     check res[0].action == aFailed
     check readFile(outside / "sub/tool.exe") == "TOOL"
+
+suite "review fixes (PR 3, round 6)":
+  setup:
+    let root = getTempDir() / "toolkit-updater-pr3r6-" & $getCurrentProcessId()
+    removeDir(root)
+    createDir(root / dataDirName)
+    let net = FakeNet()
+    let marker = cacheDir(root) / ("App-" & sha256Of("App")[0 ..< 8] & ".inprogress")
+  teardown:
+    for f in walkDirRec(root, yieldFilter = {pcDir}):
+      setFilePermissions(f, {fpUserRead, fpUserWrite, fpUserExec})
+    removeDir(root)
+
+  test "a leftover marker for the recorded install doesn't block the next version":
+    let z1 = zipOf({"a.txt": "a1"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    writeFile(marker, $(%*{"dir": "Tools/App", "version": "1"})) # unplugged before removal
+    let z2 = zipOf({"a.txt": "a2"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aUpdated
+    check not fileExists(marker)
+
+  test "a half-done upgrade is never called up to date":
+    let z1 = zipOf({"a.txt": "a1", "sub/b.txt": "b1"})
+    net.files["https://e.com/a1.zip"] = z1
+    let m1 = manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1))
+    discard runUpdate(root, m1, net.http, 1, Options())
+    writeFile(root / "Tools/App/a.txt", "a2") # v2 got this far
+    writeFile(marker, $(%*{"dir": "Tools/App", "version": "2"}))
+    let res = runUpdate(root, m1, net.http, 2, Options()) # the due version went back to 1
+    check res[0].action == aFailed
+    check "stopped halfway" in res[0].message
+    check runUpdate(root, m1, net.http, 3, Options(dryRun: true))[0].action == aFailed
+
+  test "a failed run that changed nothing leaves no marker":
+    let z1 = zipOf({"a.txt": "a1"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    setFilePermissions(root / "Tools/App", {fpUserRead, fpUserExec}) # write-protected
+    let z2 = zipOf({"a.txt": "a2"})
+    net.files["https://e.com/a2.zip"] = z2
+    check runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                          version = "2")), net.http, 2, Options())[0].action == aFailed
+    check not fileExists(marker)
+
+  test "copies set aside before a failure are reported":
+    let z1 = zipOf({"a.txt": "a1", "sub/b.txt": "b1"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    writeFile(root / "Tools/App/a.txt", "my edit")
+    setFilePermissions(root / "Tools/App/sub", {fpUserRead, fpUserExec})
+    let z2 = zipOf({"a.txt": "a2", "sub/b.txt": "b2"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aFailed
+    check "a.txt.before-update" in res[0].message
+
+  test "your empty folders are never removed":
+    let z1 = zipOf({"d/x": "x", "keep": "k"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    createDir(root / "Tools/App/d/my-empty")
+    let z2 = zipOf({"d": "now a file", "keep": "k"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aUpdated
+    check dirExists(root / "Tools/App/d.before-update/my-empty")
+    check readFile(root / "Tools/App/d") == "now a file"
