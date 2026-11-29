@@ -1,7 +1,7 @@
 ## The real download code against a local server that redirects on the same
 ## host, the way SourceForge does.
 
-import std/[unittest, net, os, strutils, httpclient]
+import std/[unittest, net, os, strutils, httpclient, asyncdispatch, heapqueue]
 import toolkit_updater/[nethttp, adapters]
 
 var port: Port
@@ -26,8 +26,12 @@ proc serve(server: Socket) {.thread.} =
         of "/nohead/a": # HEAD refused; GET redirects on the same host
           resp = "HTTP/1.1 301 Moved Permanently\r\nLocation: /b\r\n" &
                  "Content-Length: 21\r\n\r\n301 Moved Permanently"
-        of "/down": # redirect to plain http
-          resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/x\r\nContent-Length: 0\r\n\r\n"
+        of "/ftp": # redirect to a non-http scheme
+          resp = "HTTP/1.1 302 Found\r\nLocation: ftp://127.0.0.1/x\r\nContent-Length: 0\r\n\r\n"
+        of "/big": # several MB, to check the body streams in many chunks
+          let body = "x".repeat(8 * 1024 * 1024)
+          resp = "HTTP/1.1 200 OK\r\nContent-Length: " & $body.len & "\r\n\r\n" &
+                 (if head: "" else: body)
         of "/loop":
           resp = "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n"
         of "/a": # same-host redirect with a body, like SourceForge
@@ -62,15 +66,27 @@ suite "downloads":
     newHttp().download(base & "/a", dest)
     check readFile(dest) == "data"
 
-  test "servers that refuse HEAD still work":
+  test "servers that answer HEAD and GET differently still work":
     newHttp().download(base & "/nohead/a", dest)
     check readFile(dest) == "data"
 
-  test "a redirect page is never saved as the download":
+  test "a redirect or error page is never saved as the download":
     expect HttpRequestError:
       newHttp().download(base & "/loop", dest)
+    check not fileExists(dest)
     expect HttpRequestError:
       newHttp().download(base & "/missing", dest)
+    check not fileExists(dest)
+
+  test "downloads refuse redirects to other schemes":
+    expect HttpRequestError:
+      newHttp().download(base & "/ftp", dest)
+    check not fileExists(dest)
+
+  test "large bodies stream completely without piling up timers":
+    newHttp().download(base & "/big", dest)
+    check getFileSize(dest) == 8 * 1024 * 1024
+    check getGlobalDispatcher().timers.len() < 10
 
   test "an https download never follows a redirect to plain http":
     check not isAllowedRedirect("https://a.example/x", "http://b.example/y")

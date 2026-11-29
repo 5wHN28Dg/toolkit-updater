@@ -1,6 +1,6 @@
 ## The real network implementation of `Http`.
 
-import std/[asyncdispatch, httpclient, os, strutils, uri]
+import std/[asyncdispatch, httpclient, monotimes, os, strutils, times, uri]
 import adapters
 
 const userAgent = "toolkit-updater"
@@ -24,6 +24,17 @@ const
   connectTimeout = 60_000 ## ms to get a response's headers
   readTimeout = 120_000   ## ms to wait for each piece of the body
 
+proc await[T](fut: Future[T], timeoutMs: int, what: string): T =
+  ## Runs the event loop until `fut` is done, failing after `timeoutMs` of
+  ## waiting. Polls instead of arming a timer per call, so a download of
+  ## millions of chunks doesn't pile up timers.
+  let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+  while not fut.finished:
+    if getMonoTime() > deadline:
+      raise newException(HttpRequestError, "timed out " & what)
+    poll(1000)
+  fut.read
+
 proc downloadTo*(url, dest: string) =
   ## Downloads `url` to `dest`, following redirects itself: one GET per hop
   ## on a fresh connection, and the body is only saved from a 2xx response.
@@ -34,32 +45,31 @@ proc downloadTo*(url, dest: string) =
   for _ in 0 ..< maxHops:
     let client = newAsyncHttpClient(userAgent = userAgent, maxRedirects = 0)
     try:
-      let fut = client.request(current, HttpGet)
-      if not waitFor fut.withTimeout(connectTimeout):
-        raise newException(HttpRequestError, "timed out waiting for " & current)
-      let resp = fut.read
+      let host = parseUri(current).hostname
+      let resp = await(client.request(current, HttpGet), connectTimeout,
+                       "waiting for " & host)
       if resp.code in [Http301, Http302, Http303, Http307, Http308] and
           resp.headers.getOrDefault("location").len > 0:
         let next = $combine(parseUri(current), parseUri(resp.headers["location"]))
         if not isAllowedRedirect(current, next):
-          raise newException(HttpRequestError, "refusing a redirect from " &
-            parseUri(current).hostname & " to a non-https address")
+          raise newException(HttpRequestError, "refusing a redirect from " & host &
+            " to a " & parseUri(next).scheme & ": address")
         current = next
         continue
       if not resp.code.is2xx:
-        raise newException(HttpRequestError, parseUri(current).hostname & ": " & resp.status)
+        raise newException(HttpRequestError, host & ": " & resp.status)
       var f = open(dest, fmWrite)
       defer: f.close()
       while true:
-        let chunk = resp.bodyStream.read()
-        if not waitFor chunk.withTimeout(readTimeout):
-          raise newException(HttpRequestError, "download stalled: " & parseUri(current).hostname)
-        let (hasData, data) = chunk.read
+        let (hasData, data) = await(resp.bodyStream.read(), readTimeout,
+                                    "downloading from " & host)
         if not hasData: break
         f.write(data)
       return
     finally:
-      client.close()
+      # Closing a TLS connection can itself fail (e.g. after a reset); that
+      # must not hide the real outcome.
+      try: client.close() except CatchableError: discard
   raise newException(HttpRequestError, "too many redirects for " & url)
 
 proc newHttp*(): Http =
