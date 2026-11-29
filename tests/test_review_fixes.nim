@@ -298,17 +298,17 @@ suite "review round 3 fixes":
     check real[0].action == aUpdated
     check real[1].action == aUpdated
 
-  test "two path items can swap files":
+  test "swapping two items' files fails safely and loses nothing":
     net.files["https://e.com/A.iso"] = "a"
     net.files["https://e.com/B.iso"] = "b"
     discard runUpdate(root, manifestOf(urlItem("A", "x.iso", "a"), urlItem("B", "y.iso", "b")),
                       net.http, 1, Options())
     let res = runUpdate(root, manifestOf(urlItem("A", "y.iso", "a"), urlItem("B", "x.iso", "b")),
                         net.http, 2, Options())
-    check res[0].action == aUpdated
-    check res[1].action == aUpdated
-    check readFile(root / "y.iso") == "a"
-    check readFile(root / "x.iso") == "b"
+    check res[0].action == aFailed
+    check res[1].action == aFailed
+    check readFile(root / "x.iso") == "a"
+    check readFile(root / "y.iso") == "b"
 
   test "a failed state save is reported and stops the run":
     net.files["https://e.com/A.iso"] = "a"
@@ -327,3 +327,62 @@ suite "review round 3 fixes":
 
   test "a + in a download URL stays a +":
     check fileNameFromUrl("https://e.com/a+b.iso") == "a+b.iso"
+
+suite "review round 4 fixes":
+  setup:
+    let root = getTempDir() / "toolkit-updater-fixes4-" & $getCurrentProcessId()
+    removeDir(root)
+    createDir(root / dataDirName)
+    let net = FakeNet()
+  teardown:
+    removeDir(root)
+
+  test "a dir item never overwrites or deletes a path item's installed file":
+    net.files["https://e.com/A.iso"] = "a"
+    net.files["https://e.com/b1/a.iso"] = "b1"
+    net.files["https://e.com/b2/a-2.iso"] = "b2"
+    let a1 = "{\"name\":\"A\",\"type\":\"url\",\"url\":\"https://e.com/A.iso\",\"version\":\"1\"," &
+      "\"path\":\"isos/a.iso\",\"sha256\":\"" & sha256Of("a") & "\"}"
+    check runUpdate(root, parseManifest("{\"items\":[" & a1 & "]}"), net.http, 1, Options())[0].action == aUpdated
+    # A moves to a new path but its download now fails (404).
+    let a2 = "{\"name\":\"A\",\"type\":\"url\",\"url\":\"https://e.com/A2.iso\",\"version\":\"2\"," &
+      "\"path\":\"isos/a2.iso\",\"sha256\":\"" & sha256Of("a2") & "\"}"
+    proc b(url, content: string): string =
+      "{\"name\":\"B\",\"type\":\"url\",\"url\":\"" & url & "\",\"version\":\"" & content &
+        "\",\"dir\":\"isos\",\"sha256\":\"" & sha256Of(content) & "\"}"
+    var res = runUpdate(root, parseManifest("{\"items\":[" & a2 & "," & b("https://e.com/b1/a.iso", "b1") & "]}"),
+                        net.http, 2, Options())
+    check res[0].action == aFailed
+    check res[1].action == aFailed
+    check readFile(root / "isos/a.iso") == "a"
+    # Even if B somehow owned an old file there, its upgrade must not delete A's file.
+    var st = loadState(statePath(root))
+    st["B"] = ItemState(version: "b1", file: "isos/a.iso")
+    saveState(statePath(root), st)
+    res = runUpdate(root, parseManifest("{\"items\":[" & a2 & "," & b("https://e.com/b2/a-2.iso", "b2") & "]}"),
+                    net.http, 3, Options())
+    check res[1].action == aUpdated
+    check readFile(root / "isos/a.iso") == "a"
+
+  test "an item already installed at a file keeps updating it despite an alias":
+    net.files["https://e.com/A.iso"] = "a"
+    net.files["https://e.com/B.iso"] = "b"
+    discard runUpdate(root, manifestOf(urlItem("A", "x.iso", "a")), net.http, 1, Options())
+    createSymlink(root / "x.iso", root / "y.iso") # y.iso is x.iso, as exFAT folding could make it
+    var res = runUpdate(root, manifestOf(urlItem("A", "x.iso", "a"), urlItem("B", "y.iso", "b")),
+                        net.http, 2, Options())
+    check res[1].action == aFailed
+    net.files["https://e.com/A.iso"] = "a2"
+    res = runUpdate(root, manifestOf(urlItem("A", "x.iso", "a2", version = "2"), urlItem("B", "y.iso", "b")),
+                    net.http, 3, Options())
+    check res[0].action == aUpdated
+
+  test "an old version that changed since install is not deleted":
+    net.files["https://e.com/X.iso"] = "1"
+    discard runUpdate(root, manifestOf(urlItem("X", "isos/x-1.iso", "1")), net.http, 1, Options())
+    writeFile(root / "isos/x-1.iso", "user edited this")
+    net.files["https://e.com/X.iso"] = "2"
+    let res = runUpdate(root, manifestOf(urlItem("X", "isos/x-2.iso", "2", version = "2")),
+                        net.http, 2, Options())
+    check res[0].action == aUpdated
+    check readFile(root / "isos/x-1.iso") == "user edited this"

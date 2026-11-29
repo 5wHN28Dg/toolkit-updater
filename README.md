@@ -60,18 +60,23 @@ See [`examples/manifest.json`](examples/manifest.json). Each item has a
   (handy for Ventoy, whose menu shows file names).
 
 When a new version is installed under a new name, the previous file is
-deleted, but only if this tool installed it, it's in the same folder, and no
-other item claims it. If you move an item to another folder, the old copy
-stays where it was.
+deleted, but only if this tool installed it, it's in the same folder, its
+contents are still exactly what was installed, and no other item claims it.
+If you move an item to another folder, the old copy stays where it was.
 
 The first install overwrites any file already at the target path. Paths are
 relative to `--root`, can't escape it, can't point into `.toolkit-updater/`,
 and no part of them may end in a dot or space (Windows and exFAT drop those,
 so two spellings would name one file). Letter case is ignored when comparing
 paths, as on exFAT, and before writing or deleting, the tool also asks the
-filesystem whether two names are really one file. Two items can't install the
-same file; one of them fails with a message naming the other. Renaming or removing an item releases
-its file.
+filesystem whether two names are really one file.
+
+Each file has one owner: a `path` item owns its path, and every item owns the
+file it last installed. An item that would write another item's file fails
+with a message naming the owner, and nothing is overwritten. To move a file
+from one item to another (for example swapping two paths), give the current
+owner a new path and run `update` first. Renaming or removing an item
+releases its file, which stays on the drive.
 
 ### `github_release`
 
