@@ -386,3 +386,31 @@ suite "review round 4 fixes":
                         net.http, 2, Options())
     check res[0].action == aUpdated
     check readFile(root / "isos/x-1.iso") == "user edited this"
+
+suite "fingerprint format":
+  test "fingerprints from before checksum_name/extract don't force a re-download":
+    let root = getTempDir() / "toolkit-updater-spec-" & $getCurrentProcessId()
+    removeDir(root)
+    createDir(root / dataDirName)
+    defer: removeDir(root)
+    let net = FakeNet()
+    net.texts[githubApiUrl("o/r")] = $(%*{"tag_name": "v1", "assets": [
+      {"name": "r-1.exe", "browser_download_url": "https://dl/r-1.exe",
+       "digest": "sha256:" & sha256Of("r")}]})
+    net.files["https://dl/r-1.exe"] = "r"
+    let m = parseManifest("""{"items":[{"name":"R","type":"github_release","repo":"o/r",
+      "asset":"r-*.exe","dir":"Tools","check_every_hours":24}]}""")
+    check runUpdate(root, m, net.http, 1, Options())[0].action == aUpdated
+    # Rewrite the recorded fingerprint the way the previous release computed it.
+    var st = loadState(statePath(root))
+    st["R"].spec = sha256Of("github_release\0o/r\0r-*.exe\0\0\0\0\0\0\0tools\0false")
+    saveState(statePath(root), st)
+    net.files.del("https://dl/r-1.exe") # a re-download would now fail
+    check runUpdate(root, m, net.http, 2, Options(force: true))[0].action == aUpToDate
+    check runUpdate(root, m, net.http, 3, Options(dryRun: true, force: true))[0].action == aUpToDate
+    # Within check_every_hours, an old-format fingerprint still skips the check.
+    st = loadState(statePath(root))
+    st["R"].spec = sha256Of("github_release\0o/r\0r-*.exe\0\0\0\0\0\0\0tools\0false")
+    st["R"].lastChecked = 10
+    saveState(statePath(root), st)
+    check runUpdate(root, m, net.http, 20, Options())[0].action == aSkipped

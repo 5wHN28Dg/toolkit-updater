@@ -90,6 +90,18 @@ proc specOf(item: Item): string =
            pathKey(item.dir) & "\0" & $item.allowUnverified & "\0" &
            item.checksumName & "\0" & item.extract)
 
+proc specMatches(recorded: string, item: Item): bool =
+  ## Whether a recorded fingerprint is this manifest entry's. Fingerprints
+  ## written before `checksum_name` and `extract` existed are still accepted
+  ## for entries that don't use those fields, so upgrading the tool doesn't
+  ## make every item download again.
+  if recorded == specOf(item): return true
+  item.checksumName.len == 0 and item.extract.len == 0 and recorded == sha256Of(
+    $item.kind & "\0" & item.repo & "\0" & item.asset & "\0" & item.checksumAsset &
+    "\0" & item.url & "\0" & item.version & "\0" & item.sha256 & "\0" &
+    item.checksumUrl & "\0" & pathKey(item.path) & "\0" & pathKey(item.dir) & "\0" &
+    $item.allowUnverified)
+
 proc checkOwner(root: string, st: State, m: Manifest, item: Item, rel: string) =
   let owner = ownerOf(root, st, m, rel, item.name, installing = true)
   if owner.len > 0:
@@ -361,8 +373,9 @@ proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
     let cur = st.getOrDefault(item.name)
     let version = if isContentTracked(item): got[0 ..< 12] else: r.version
     if isContentTracked(item) and cur.file.len > 0 and existsAt(root / cur.file) and
-        cur.sourceSha256 == got and cur.spec == specOf(item):
+        cur.sourceSha256 == got and specMatches(cur.spec, item):
       st[item.name].lastChecked = now
+      st[item.name].spec = specOf(item)
       return Outcome(name: item.name, action: aUpToDate, fromVersion: cur.version,
                      toVersion: cur.version)
     syncFile(part)
@@ -400,14 +413,14 @@ proc processItem(root: string, m: Manifest, item: Item, st: var State, http: Htt
             else: now - cur.lastChecked
   # Skip only if the manifest entry is unchanged since the last check.
   if not opts.force and item.checkEveryHours > 0 and installed and
-      cur.spec == specOf(item) and age < int64(item.checkEveryHours) * 3600:
+      specMatches(cur.spec, item) and age < int64(item.checkEveryHours) * 3600:
     return Outcome(name: item.name, action: aSkipped, fromVersion: cur.version)
 
   let r = resolve(item, http)
   if isContentTracked(item):
     if not opts.dryRun:
       return install(root, m, item, r, st, http, unpacker, now)
-    if installed and cur.spec == specOf(item):
+    if installed and specMatches(cur.spec, item):
       return Outcome(name: item.name, action: aUnknown, fromVersion: cur.version,
                      message: "it has no version; update downloads it and compares")
     return Outcome(name: item.name, action: aWouldUpdate, fromVersion: cur.version,
@@ -420,7 +433,7 @@ proc processItem(root: string, m: Manifest, item: Item, st: var State, http: Htt
   let installedFrom = if cur.sourceSha256.len > 0: cur.sourceSha256 else: cur.sha256
   let sameBytes = r.sha256.len == 0 or r.sha256 == installedFrom
   # A changed manifest entry (e.g. a different `extract`) reinstalls.
-  let sameSpec = cur.spec.len == 0 or cur.spec == specOf(item)
+  let sameSpec = cur.spec.len == 0 or specMatches(cur.spec, item)
   if installed and sameTarget and sameBytes and sameSpec and cur.version == r.version:
     if not opts.dryRun:
       st[item.name].lastChecked = now
