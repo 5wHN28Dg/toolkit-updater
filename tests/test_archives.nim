@@ -78,7 +78,7 @@ suite "extract all":
     let res = runUpdate(root, manifestOf(item("App", "https://e.com/app.zip", "Tools/App", z)),
                         net.http, 1, Options())
     check res[0].action == aFailed
-    check "didn't install" in res[0].message
+    check "empty or move" in res[0].message
     check readFile(root / "Tools/App/mine.txt") == "keep me"
 
   test "archive entries that escape the folder are refused before writing anything":
@@ -346,19 +346,17 @@ suite "review fixes (PR 3)":
     check readFile(root / "Tools/T/tool.txt") == "txt"
     check not fileExists(root / "Tools/T/tool.exe")
 
-  test "a plain download can become an unpacked folder in the same place":
+  test "switching a plain download to a folder needs the folder emptied first":
     let z = zipOf({"app.exe": "v1"})
     net.files["https://e.com/app.zip"] = z
     let plain = "{\"name\":\"App\",\"type\":\"url\",\"url\":\"https://e.com/app.zip\"," &
       "\"version\":\"1\",\"dir\":\"Tools/App\",\"sha256\":\"" & sha256Of(z) & "\"}"
     check runUpdate(root, manifestOf(plain), net.http, 1, Options())[0].action == aUpdated
-    check fileExists(root / "Tools/App/app.zip")
     let res = runUpdate(root, manifestOf(item("App", "https://e.com/app.zip", "Tools/App", z)),
                         net.http, 2, Options())
-    check res[0].action == aUpdated
-    check readFile(root / "Tools/App/app.exe") == "v1"
-    check not fileExists(root / "Tools/App/app.zip")
-
+    check res[0].action == aFailed
+    check "empty or move" in res[0].message
+    check fileExists(root / "Tools/App/app.zip")
   test "OpenSSL 3 checksum lines":
     let h = "e".repeat(64)
     check findInSums("SHA2-256(x.zip)= " & h & "\n", "x.zip") == h
@@ -555,50 +553,30 @@ suite "review fixes (PR 3, round 4)":
     check readFile(root / "Tools/App/x.before-update-2/mine") == "mine"
     check readFile(root / "Tools/App/x.before-update/y") == "y"
 
-  test "switching a plain download to a folder replaces the download, even when interrupted":
-    let z = zipOf({"app.exe": "unpacked"})
-    net.files["https://e.com/app.exe"] = "plain"
-    let plain = "{\"name\":\"App\",\"type\":\"url\",\"url\":\"https://e.com/app.exe\"," &
-      "\"version\":\"1\",\"dir\":\"Tools/App\",\"sha256\":\"" & sha256Of("plain") & "\"}"
-    discard runUpdate(root, manifestOf(plain), net.http, 1, Options())
-    net.files["https://e.com/app.zip"] = z
-    let res = runUpdate(root, manifestOf(item("App", "https://e.com/app.zip", "Tools/App", z)),
-                        net.http, 2, Options())
-    check res[0].action == aUpdated
-    check "before-update" notin res[0].message
-    check readFile(root / "Tools/App/app.exe") == "unpacked"
-
-  test "a plain download in a subfolder doesn't block switching to a folder":
-    net.files["https://e.com/tool.iso"] = "iso"
-    let plain = "{\"name\":\"App\",\"type\":\"url\",\"url\":\"https://e.com/tool.iso\"," &
-      "\"version\":\"1\",\"dir\":\"Tools/App/iso\",\"sha256\":\"" & sha256Of("iso") & "\"}"
-    discard runUpdate(root, manifestOf(plain), net.http, 1, Options())
-    let z = zipOf({"app.exe": "a"})
-    net.files["https://e.com/app.zip"] = z
-    let res = runUpdate(root, manifestOf(item("App", "https://e.com/app.zip", "Tools/App", z)),
-                        net.http, 2, Options())
-    check res[0].action == aUpdated
-    check not fileExists(root / "Tools/App/iso/tool.iso")
-    check not dirExists(root / "Tools/App/iso")
-
-  test "an interrupted first install is finished even after a newer release":
-    # The disk as an interrupted v2 install leaves it: one file moved in, the
-    # run's note in the cache, nothing recorded in state.
+  test "an interrupted install finishes for the same version, and stops clearly for another":
+    # The disk as an interrupted v2 first install leaves it: one file moved
+    # in, the in-progress marker in the cache, nothing recorded in state.
+    let z2 = zipOf({"a.txt": "a2", "b.txt": "b2"})
+    net.files["https://e.com/v2.zip"] = z2
+    let marker = cacheDir(root) / ("App-" & sha256Of("App")[0 ..< 8] & ".inprogress")
     createDir(root / "Tools/App")
     writeFile(root / "Tools/App/a.txt", "a2")
     createDir(cacheDir(root))
-    writeFile(cacheDir(root) / ("App-" & sha256Of("App")[0 ..< 8] & ".pending"),
-              $(%*{"a.txt": sha256Of("a2"), "b.txt": sha256Of("b2")}))
-    let z3 = zipOf({"a.txt": "a3", "c.txt": "c3"})
+    writeFile(marker, $(%*{"dir": "Tools/App", "version": "2"}))
+    # A newer version is due: stop, touch nothing.
+    let z3 = zipOf({"a.txt": "a3"})
     net.files["https://e.com/v3.zip"] = z3
-    let res = runUpdate(root, manifestOf(item("App", "https://e.com/v3.zip", "Tools/App", z3,
+    var res = runUpdate(root, manifestOf(item("App", "https://e.com/v3.zip", "Tools/App", z3,
                                               version = "3")), net.http, 2, Options())
+    check res[0].action == aFailed
+    check "stopped halfway" in res[0].message
+    check readFile(root / "Tools/App/a.txt") == "a2"
+    # The same version: finish it, and clear the marker once recorded.
+    res = runUpdate(root, manifestOf(item("App", "https://e.com/v2.zip", "Tools/App", z2,
+                                          version = "2")), net.http, 3, Options())
     check res[0].action == aUpdated
-    check readFile(root / "Tools/App/a.txt") == "a3"
-    check readFile(root / "Tools/App/c.txt") == "c3"
-    check not fileExists(root / "Tools/App/a.txt.before-update")
-    check toSeq(walkDir(cacheDir(root))).len == 0
-
+    check readFile(root / "Tools/App/b.txt") == "b2"
+    check not fileExists(marker)
   test "an unchanged old file where a folder is now needed is removed, not set aside":
     let z1 = zipOf({"plugins": "old file", "app.exe": "v1"})
     net.files["https://e.com/a1.zip"] = z1
@@ -611,3 +589,55 @@ suite "review fixes (PR 3, round 4)":
     check res[0].action == aUpdated
     check "before-update" notin res[0].message
     check readFile(root / "Tools/App/plugins/x.dll") == "x"
+
+  test "an unchanged old folder where a file is now needed is removed, not set aside":
+    let z1 = zipOf({"plugins/x.dll": "x", "app.exe": "v1"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    let z2 = zipOf({"plugins": "now a file", "app.exe": "v2"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aUpdated
+    check "before-update" notin res[0].message
+    check readFile(root / "Tools/App/plugins") == "now a file"
+
+  test "the in-progress marker stays until the install is recorded in state":
+    let z1 = zipOf({"a.dll": "v1"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    createDir(statePath(root) & ".tmp") # makes saving state fail
+    let z2 = zipOf({"a.dll": "v2"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[^1].action == aFailed
+    check fileExists(cacheDir(root) / ("App-" & sha256Of("App")[0 ..< 8] & ".inprogress"))
+    removeDir(statePath(root) & ".tmp")
+    # A newer release now stops clearly instead of misreading v2's files.
+    let z3 = zipOf({"a.dll": "v3"})
+    net.files["https://e.com/a3.zip"] = z3
+    check runUpdate(root, manifestOf(item("App", "https://e.com/a3.zip", "Tools/App", z3,
+                                          version = "3")), net.http, 3, Options())[0].action == aFailed
+    check readFile(root / "Tools/App/a.dll") == "v2"
+
+  test "a symlinked subfolder in a folder being taken over is refused; the outside file survives":
+    let outside = getTempDir() / "toolkit-updater-out5-" & $getCurrentProcessId()
+    removeDir(outside)
+    createDir(outside / "sub")
+    defer: removeDir(outside)
+    writeFile(outside / "sub/tool.exe", "TOOL")
+    net.files["https://e.com/tool.exe"] = "TOOL"
+    let plain = "{\"name\":\"App\",\"type\":\"url\",\"url\":\"https://e.com/tool.exe\"," &
+      "\"version\":\"1\",\"dir\":\"Tools/App/sub\",\"sha256\":\"" & sha256Of("TOOL") & "\"}"
+    discard runUpdate(root, manifestOf(plain), net.http, 1, Options())
+    removeDir(root / "Tools/App/sub")
+    createSymlink(outside / "sub", root / "Tools/App/sub")
+    let z = zipOf({"app.exe": "a"})
+    net.files["https://e.com/app.zip"] = z
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/app.zip", "Tools/App", z)),
+                        net.http, 2, Options())
+    check res[0].action == aFailed
+    check readFile(outside / "sub/tool.exe") == "TOOL"

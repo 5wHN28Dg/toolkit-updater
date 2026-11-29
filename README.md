@@ -126,19 +126,20 @@ unpacks to more than 16 GiB in total is refused.
 
 With `"extract": "all"`, if every file in the zip sits in one top-level
 folder (`app-1.2/...`), that folder is dropped. The item owns its whole
-`dir`: nothing else may install into it, the tool refuses to unpack into a
-folder that already holds files it didn't install (other than the item's own
-previous download), and it refuses a `dir` that is or goes through a symbolic
-link.
+`dir`: nothing else may install into it, the folder must be empty (or
+already this item's) on the first install, and the tool refuses a `dir` that
+is or goes through a symbolic link. To turn a plain download into an unpacked
+folder, delete the old download first.
 
 Upgrades update the folder in place, file by file, and never delete anything
 of yours:
 
-- Each file of the new version is moved into place. If a file you added or
-  edited (or one that got damaged) is in the way, or a file where the new
-  version has a folder or the other way round, yours is renamed to
-  `NAME.before-update` first (never to a name either version ships), and the
-  update says so.
+- Each file of the new version is moved into place. Only a file
+  byte-identical to what this item last installed is ever replaced. Anything
+  else in the way (a file you added or edited, one that got damaged, a folder
+  of yours where the new version has a file, or the other way round) is
+  renamed to `NAME.before-update` first (never to a name either version
+  ships), and the update says so.
 - A file only the previous version shipped is removed if it is unchanged;
   if you edited it, it stays.
 - Everything else in the folder (settings the app saved, plugins, empty
@@ -146,11 +147,10 @@ of yours:
 
 Every path is checked (no symbolic links) before anything is moved. If a run
 stops halfway, the folder holds a mix of both versions until the next run,
-which finishes the job, even for a first install and even if a newer release
-came out in between (the tool notes what it is installing in its cache
-before moving anything). Switching an item from a plain download to an
-unpacked folder replaces that download. Paths recorded in `state.json` are
-only trusted when they stay inside the root. `verify` checks every file the install
+which finishes the job if it installs the same version (first installs
+included). If a newer version is due by then, the update stops and tells you
+how to clean up, rather than guess which files are whose. Paths recorded in
+`state.json` are only trusted when they stay inside the root. `verify` checks every file the install
 shipped and ignores files added later.
 
 Changing an item's `extract` (or anything else about what it downloads)
