@@ -1,0 +1,6 @@
+nimcache/
+/toolkit-updater
+/toolkit_updater
+tests/*
+!tests/*.nim
+!tests/config.nims

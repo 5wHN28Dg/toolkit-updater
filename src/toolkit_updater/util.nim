@@ -1,0 +1,97 @@
+## Small pure helpers: glob matching, hashing, checksum-file parsing.
+
+import std/[os, sequtils, strutils, uri]
+import checksums/sha2
+when defined(posix): import std/posix
+
+proc syncFile*(path: string) =
+  ## Force a file's data onto the drive, so a later rename can't land first.
+  ## Raises if the drive reports a write error.
+  when defined(posix):
+    let fd = posix.open(path.cstring, O_RDONLY)
+    if fd < 0: raiseOSError(osLastError(), path)
+    let rc = fsync(fd)
+    let err = osLastError()
+    discard posix.close(fd)
+    if rc != 0: raiseOSError(err, path)
+
+proc syncDir*(path: string) =
+  ## Force a folder's entries (renames, new files) onto the drive. Best
+  ## effort: some filesystems don't support syncing folders.
+  when defined(posix):
+    let fd = posix.open(path.cstring, O_RDONLY)
+    if fd >= 0:
+      discard fsync(fd)
+      discard posix.close(fd)
+
+proc matchGlob*(pattern, s: string): bool =
+  ## `*` matches any run of characters, `?` matches one character.
+  var p, i = 0
+  var starP = -1
+  var starI = 0
+  while i < s.len:
+    if p < pattern.len and (pattern[p] == '?' or pattern[p] == s[i]):
+      inc p; inc i
+    elif p < pattern.len and pattern[p] == '*':
+      starP = p; starI = i; inc p
+    elif starP >= 0:
+      p = starP + 1; inc starI; i = starI
+    else:
+      return false
+  while p < pattern.len and pattern[p] == '*': inc p
+  p == pattern.len
+
+proc toHex(d: openArray[char]): string =
+  const digits = "0123456789abcdef"
+  for c in d:
+    result.add digits[ord(c) shr 4]
+    result.add digits[ord(c) and 0xF]
+
+proc sha256File*(path: string): string =
+  var ctx = initSha_256()
+  var f = open(path, fmRead)
+  defer: f.close()
+  var buf = newString(1 shl 20)
+  while true:
+    let n = f.readBuffer(buf[0].addr, buf.len)
+    if n <= 0: break
+    ctx.update(buf.toOpenArray(0, n - 1))
+  toHex(ctx.digest)
+
+proc sha256Of*(data: string): string =
+  var ctx = initSha_256()
+  ctx.update(data)
+  toHex(ctx.digest)
+
+proc findInSums*(text, fileName: string): string =
+  ## Finds the SHA-256 for `fileName` in a checksum file. Understands the
+  ## `sha256sum` format ("HASH  name" / "HASH *name") and the BSD format
+  ## ("SHA256 (name) = HASH"). Returns "" when the file is not listed.
+  for raw in text.splitLines:
+    let line = raw.strip
+    if line.len == 0 or line.startsWith('#'): continue
+    if line.startsWith("SHA256 ("):
+      let close = line.find(") = ")
+      if close > 0 and line[8 ..< close] == fileName:
+        return line[close + 4 .. ^1].strip.toLowerAscii
+      continue
+    let parts = line.splitWhitespace(maxsplit = 1)
+    if parts.len != 2 or parts[0].len != 64 or not parts[0].allCharsInSet(HexDigits):
+      continue
+    var name = parts[1].strip
+    if name.startsWith('*'): name = name[1 .. ^1]
+    if name.startsWith("./"): name = name[2 .. ^1]
+    if name == fileName:
+      return parts[0].toLowerAscii
+  ""
+
+proc fileNameFromUrl*(url: string): string =
+  let path = parseUri(url).path
+  result = decodeUrl(path[path.rfind('/') + 1 .. ^1], decodePlus = false)
+
+proc isSafeFileName*(name: string): bool =
+  ## A plain file name we are willing to create: no folders, no names that
+  ## exFAT/FAT (which most USB drives use) would reject.
+  name.len > 0 and name.len <= 255 and name notin [".", ".."] and
+    name[^1] notin {'.', ' '} and
+    not name.anyIt(it in {'/', '\\', ':', '*', '?', '"', '<', '>', '|'} or ord(it) < 32)
