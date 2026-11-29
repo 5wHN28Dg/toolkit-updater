@@ -1,7 +1,7 @@
 ## The real download code against a local server that redirects on the same
 ## host, the way SourceForge does.
 
-import std/[unittest, net, os, strutils, httpclient, asyncdispatch, heapqueue]
+import std/[unittest, net, os, strutils, httpclient]
 import toolkit_updater/[nethttp, adapters]
 
 var port: Port
@@ -107,15 +107,12 @@ suite "downloads":
       newHttp().download(base & "/partial", dest)
     check not fileExists(dest)
 
-  test "large bodies stream completely without piling up timers":
-    newHttp().download(base & "/big", dest)
-    check getFileSize(dest) == 8 * 1024 * 1024
-    check getGlobalDispatcher().timers.len() < 10
-
-  test "an https download never follows a redirect to plain http":
-    check not isAllowedRedirect("https://a.example/x", "http://b.example/y")
-    check isAllowedRedirect("https://a.example/x", "https://b.example/y")
-    check isAllowedRedirect("http://a.example/x", "https://b.example/y")
-    check isAllowedRedirect("https://a.example/x", "HTTPS://b.example/y")
-    check not isAllowedRedirect("https://a.example/x", "file:///etc/passwd")
-    check not isAllowedRedirect("http://a.example/x", "ftp://b.example/y")
+  test "an https download never follows a redirect to anything but https":
+    let a = curlArgs("https://a.example/x", "out")
+    check "--proto-redir" in a
+    check a[a.find("--proto-redir") + 1] == "=https"
+    check a[a.find("--proto") + 1] == "=https"
+    check a[0] == "--disable" # never reads ~/.curlrc
+    let b = curlArgs("http://a.example/x", "out")
+    check b[b.find("--proto-redir") + 1] == "=http,https"
+    check a[^1] == "https://a.example/x" and a[^2] == "--" # a URL can't be read as an option

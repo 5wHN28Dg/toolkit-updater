@@ -15,7 +15,8 @@ that. Don't run two copies against the same drive at once.
 
 ## Build
 
-Needs Nim 2.4 or newer and OpenSSL.
+Needs Nim 2.4 or newer and OpenSSL to build, and `curl` to run (downloads
+go through it; it ships with Linux distributions, macOS and Windows 10+).
 
 ```sh
 nimble build      # produces ./toolkit-updater
