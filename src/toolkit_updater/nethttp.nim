@@ -1,6 +1,6 @@
 ## The real network implementation of `Http`.
 
-import std/[httpclient, os, uri]
+import std/[asyncdispatch, httpclient, os, strutils, uri]
 import adapters
 
 const userAgent = "toolkit-updater"
@@ -14,25 +14,52 @@ proc apiHeaders*(url, token: string): HttpHeaders =
     result["Authorization"] = "Bearer " & token
 
 proc isAllowedRedirect*(fromUrl, toUrl: string): bool =
-  ## Never let an https download be redirected to plain http.
-  not (parseUri(fromUrl).scheme == "https" and parseUri(toUrl).scheme != "https")
+  ## Never let an https download be redirected to anything but https.
+  let fromScheme = parseUri(fromUrl).scheme.toLowerAscii
+  let toScheme = parseUri(toUrl).scheme.toLowerAscii
+  toScheme in ["http", "https"] and not (fromScheme == "https" and toScheme != "https")
 
-proc resolveRedirects*(url: string): string =
-  ## Follows redirects with HEAD requests, one fresh connection per hop, and
-  ## returns the final URL. httpclient's own redirect handling in
-  ## downloadFile leaves a redirect's body on a reused connection, so a
-  ## second same-host redirect (SourceForge does this) is misread.
-  result = url
-  for _ in 0 ..< 10:
-    let client = newHttpClient(userAgent = userAgent, timeout = 60_000, maxRedirects = 0)
-    defer: client.close()
-    let resp = client.request(result, HttpHead)
-    if not resp.code.is3xx or not resp.headers.hasKey("location"):
+const
+  maxHops = 10
+  connectTimeout = 60_000 ## ms to get a response's headers
+  readTimeout = 120_000   ## ms to wait for each piece of the body
+
+proc downloadTo*(url, dest: string) =
+  ## Downloads `url` to `dest`, following redirects itself: one GET per hop
+  ## on a fresh connection, and the body is only saved from a 2xx response.
+  ## (httpclient's own redirect handling in downloadFile reuses a connection
+  ## without reading the redirect's body, which breaks on SourceForge's
+  ## same-host 301 -> 302 chain.)
+  var current = url
+  for _ in 0 ..< maxHops:
+    let client = newAsyncHttpClient(userAgent = userAgent, maxRedirects = 0)
+    try:
+      let fut = client.request(current, HttpGet)
+      if not waitFor fut.withTimeout(connectTimeout):
+        raise newException(HttpRequestError, "timed out waiting for " & current)
+      let resp = fut.read
+      if resp.code in [Http301, Http302, Http303, Http307, Http308] and
+          resp.headers.getOrDefault("location").len > 0:
+        let next = $combine(parseUri(current), parseUri(resp.headers["location"]))
+        if not isAllowedRedirect(current, next):
+          raise newException(HttpRequestError, "refusing a redirect from " &
+            parseUri(current).hostname & " to a non-https address")
+        current = next
+        continue
+      if not resp.code.is2xx:
+        raise newException(HttpRequestError, parseUri(current).hostname & ": " & resp.status)
+      var f = open(dest, fmWrite)
+      defer: f.close()
+      while true:
+        let chunk = resp.bodyStream.read()
+        if not waitFor chunk.withTimeout(readTimeout):
+          raise newException(HttpRequestError, "download stalled: " & parseUri(current).hostname)
+        let (hasData, data) = chunk.read
+        if not hasData: break
+        f.write(data)
       return
-    let next = $combine(parseUri(result), parseUri(resp.headers["location"]))
-    if not isAllowedRedirect(result, next):
-      raise newException(HttpRequestError, "refusing redirect from https to " & next)
-    result = next
+    finally:
+      client.close()
   raise newException(HttpRequestError, "too many redirects for " & url)
 
 proc newHttp*(): Http =
@@ -46,7 +73,4 @@ proc newHttp*(): Http =
     if not resp.code.is2xx:
       raise newException(HttpRequestError, url & ": " & resp.status)
     resp.body
-  result.download = proc (url, dest: string) =
-    let client = newHttpClient(userAgent = userAgent, timeout = 120_000)
-    defer: client.close()
-    client.downloadFile(resolveRedirects(url), dest)
+  result.download = proc (url, dest: string) = downloadTo(url, dest)

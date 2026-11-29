@@ -1,7 +1,7 @@
 ## The real download code against a local server that redirects on the same
 ## host, the way SourceForge does.
 
-import std/[unittest, net, os, strutils]
+import std/[unittest, net, os, strutils, httpclient]
 import toolkit_updater/[nethttp, adapters]
 
 var port: Port
@@ -19,7 +19,17 @@ proc serve(server: Socket) {.thread.} =
         let parts = reqLine.splitWhitespace
         let head = parts[0] == "HEAD"
         var resp = ""
+        if head and parts[1].startsWith("/nohead"):
+          client.send("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+          continue
         case parts[1]
+        of "/nohead/a": # HEAD refused; GET redirects on the same host
+          resp = "HTTP/1.1 301 Moved Permanently\r\nLocation: /b\r\n" &
+                 "Content-Length: 21\r\n\r\n301 Moved Permanently"
+        of "/down": # redirect to plain http
+          resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/x\r\nContent-Length: 0\r\n\r\n"
+        of "/loop":
+          resp = "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n"
         of "/a": # same-host redirect with a body, like SourceForge
           resp = "HTTP/1.1 301 Moved Permanently\r\nLocation: /b\r\n" &
                  "Content-Length: 21\r\n\r\n" & (if head: "" else: "301 Moved Permanently")
@@ -34,21 +44,38 @@ proc serve(server: Socket) {.thread.} =
     except CatchableError: discard
     client.close()
 
+let server = newSocket()
+server.setSockOpt(OptReuseAddr, true)
+server.bindAddr(Port(0), "127.0.0.1")
+server.listen()
+port = server.getLocalAddr()[1]
+var th: Thread[Socket]
+createThread(th, serve, server)
+let base = "http://127.0.0.1:" & $port
+let dest = getTempDir() / "toolkit-updater-redirect-" & $getCurrentProcessId()
+
 suite "downloads":
+  teardown:
+    if fileExists(dest): removeFile(dest)
+
   test "same-host redirect chains download the final file":
-    let server = newSocket()
-    server.setSockOpt(OptReuseAddr, true)
-    server.bindAddr(Port(0), "127.0.0.1")
-    server.listen()
-    port = server.getLocalAddr()[1]
-    var th: Thread[Socket]
-    createThread(th, serve, server)
-    let dest = getTempDir() / "toolkit-updater-redirect-" & $getCurrentProcessId()
-    defer: removeFile(dest)
-    newHttp().download("http://127.0.0.1:" & $port & "/a", dest)
+    newHttp().download(base & "/a", dest)
     check readFile(dest) == "data"
+
+  test "servers that refuse HEAD still work":
+    newHttp().download(base & "/nohead/a", dest)
+    check readFile(dest) == "data"
+
+  test "a redirect page is never saved as the download":
+    expect HttpRequestError:
+      newHttp().download(base & "/loop", dest)
+    expect HttpRequestError:
+      newHttp().download(base & "/missing", dest)
 
   test "an https download never follows a redirect to plain http":
     check not isAllowedRedirect("https://a.example/x", "http://b.example/y")
     check isAllowedRedirect("https://a.example/x", "https://b.example/y")
     check isAllowedRedirect("http://a.example/x", "https://b.example/y")
+    check isAllowedRedirect("https://a.example/x", "HTTPS://b.example/y")
+    check not isAllowedRedirect("https://a.example/x", "file:///etc/passwd")
+    check not isAllowedRedirect("http://a.example/x", "ftp://b.example/y")
