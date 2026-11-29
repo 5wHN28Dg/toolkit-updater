@@ -408,3 +408,9 @@ suite "fingerprint format":
     net.files.del("https://dl/r-1.exe") # a re-download would now fail
     check runUpdate(root, m, net.http, 2, Options(force: true))[0].action == aUpToDate
     check runUpdate(root, m, net.http, 3, Options(dryRun: true, force: true))[0].action == aUpToDate
+    # Within check_every_hours, an old-format fingerprint still skips the check.
+    st = loadState(statePath(root))
+    st["R"].spec = sha256Of("github_release\0o/r\0r-*.exe\0\0\0\0\0\0\0tools\0false")
+    st["R"].lastChecked = 10
+    saveState(statePath(root), st)
+    check runUpdate(root, m, net.http, 20, Options())[0].action == aSkipped

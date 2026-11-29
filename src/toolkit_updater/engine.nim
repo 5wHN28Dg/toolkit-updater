@@ -375,6 +375,7 @@ proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
     if isContentTracked(item) and cur.file.len > 0 and existsAt(root / cur.file) and
         cur.sourceSha256 == got and specMatches(cur.spec, item):
       st[item.name].lastChecked = now
+      st[item.name].spec = specOf(item)
       return Outcome(name: item.name, action: aUpToDate, fromVersion: cur.version,
                      toVersion: cur.version)
     syncFile(part)
