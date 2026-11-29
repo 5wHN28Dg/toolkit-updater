@@ -133,12 +133,15 @@ proc throughSymlink(root, rel: string): bool =
     if symlinkExists(p): return true
   false
 
-proc moveAside(path: string): string =
+proc moveAside(path, dest: string, reserved: HashSet[string]): string =
   ## Renames a file or folder of yours that is in the way to
   ## NAME.before-update (or NAME.before-update-2, ...) and returns the new path.
+  ## Never picks a name the new version ships (`reserved`, relative to dest).
+  proc taken(p: string): bool =
+    existsAt(p) or symlinkExists(p) or pathKey(p.relativePath(dest)) in reserved
   result = path & ".before-update"
   var n = 2
-  while existsAt(result) or symlinkExists(result):
+  while taken(result):
     result = path & ".before-update-" & $n
     inc n
   if dirExists(path): moveDir(path, result) else: moveFile(path, result)
@@ -146,7 +149,7 @@ proc moveAside(path: string): string =
 proc pruneEmpty(dir, stopAt: string) =
   ## Removes `dir` and its parents up to `stopAt` while they are empty.
   var d = dir
-  while d.len > stopAt.len and d.startsWith(stopAt) and dirExists(d) and
+  while d.startsWith(stopAt & "/") and dirExists(d) and
       not symlinkExists(d):
     for _ in walkDir(d): return
     removeDir(d)
@@ -171,23 +174,41 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
     raise newException(SourceError, rel & " is a file, not a folder")
   let cur = st.getOrDefault(item.name)
   let ownFolder = samePath(cur.file, rel)
-  if dirExists(dest) and not ownFolder:
-    for f in walkDirRec(dest, yieldFilter = {pcFile, pcLinkToFile, pcDir, pcLinkToDir},
-                        relative = true):
-      if not samePath(rel & "/" & f, cur.file):
-        raise newException(SourceError, rel & " already has files that this item didn't " &
-          "install; empty or move that folder first")
   let stage = cacheDir(root) / cacheBase(item.name) & ".new"
   if symlinkExists(stage): removeFile(stage)
   removeDir(stage)
   try:
     unpacker.all(zipPath, stage)
     let shipped = fileHashes(stage)
+    # Names are compared the way exFAT does: ignoring case.
+    var newHash: Table[string, string]
+    for (r, h) in shipped: newHash[pathKey(r)] = h
     var newSet: HashSet[string]
-    for (r, _) in shipped: newSet.incl r
+    for k in newHash.keys: newSet.incl k
     var before: Table[string, string] # what the previous version shipped
     if ownFolder:
-      for (r, h) in cur.files: before[r] = h
+      for (r, h) in cur.files: before[pathKey(r)] = h
+    # A folder this item doesn't own yet may only hold its previous plain
+    # download, or files that already are this version (an interrupted run).
+    if dirExists(dest) and not ownFolder:
+      for f in walkDirRec(dest, yieldFilter = {pcFile, pcLinkToFile, pcDir, pcLinkToDir},
+                          relative = true):
+        let k = pathKey(f)
+        let full = dest / f
+        let ok =
+          samePath(rel & "/" & f, cur.file) or
+          (dirExists(full) and not symlinkExists(full) and
+            toSeq(newSet.items).anyIt(it.startsWith(k & "/"))) or
+          (fileExists(full) and not symlinkExists(full) and k in newHash and
+            sha256File(full) == newHash[k])
+        if not ok:
+          raise newException(SourceError, rel & " already has files that this item didn't " &
+            "install; empty or move that folder first")
+    # Check every path before moving anything, so a refusal leaves the
+    # folder as it was.
+    for (r, _) in shipped:
+      if throughSymlink(root, rel & "/" & r):
+        raise newException(SourceError, rel & "/" & r & " goes through a symbolic link")
     var aside, keptEdited: seq[string]
     createDir(dest)
     # 1. Put each new file in place.
@@ -196,35 +217,39 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
       let parts = r.split('/')
       for part in parts[0 ..< ^1]:
         p = p / part
-        if symlinkExists(p):
-          raise newException(SourceError, rel & "/" & r & " goes through a symbolic link")
-        if fileExists(p): aside.add moveAside(p)
+        if fileExists(p): aside.add moveAside(p, dest, newSet)
         if not dirExists(p): createDir(p)
       let target = dest / r
-      if symlinkExists(target):
-        raise newException(SourceError, rel & "/" & r & " is a symbolic link")
       if dirExists(target):
-        aside.add moveAside(target)
+        aside.add moveAside(target, dest, newSet)
       elif fileExists(target):
         let present = sha256File(target)
         if present == h: continue # already this version (e.g. an interrupted run)
-        if before.getOrDefault(r) != present: # added or edited by you
-          aside.add moveAside(target)
+        let old = before.getOrDefault(pathKey(r))
+        if old == h and present != old:
+          keptEdited.add r # you edited it and the new version didn't change it
+          continue
+        if old != present: # added or edited by you
+          aside.add moveAside(target, dest, newSet)
       moveFile(stage / r, target)
     # 2. Remove files only the previous version shipped, if still unchanged.
-    for (r, h) in cur.files:
-      if not ownFolder or r in newSet: continue
-      let t = dest / r
-      if throughSymlink(root, rel & "/" & r) or not fileExists(t): continue
-      if sha256File(t) == h:
-        removeFile(t)
-        pruneEmpty(t.parentDir, dest)
-      else:
-        keptEdited.add r
-    # 3. Turning a plain download into a folder: remove that download.
-    if not ownFolder and cur.file.len > 0 and fileExists(root / cur.file) and
-        normRel(cur.file).relativePath(rel) notin newSet and
-        sha256File(root / cur.file) == cur.sha256:
+    if ownFolder:
+      for (r, h) in cur.files:
+        if pathKey(r) in newSet or not isSafeRelative(r): continue
+        let t = dest / r
+        if throughSymlink(root, rel & "/" & r) or not fileExists(t): continue
+        if sha256File(t) == h:
+          removeFile(t)
+          pruneEmpty(t.parentDir, dest)
+        else:
+          keptEdited.add r
+    # 3. Turning a plain download into a folder: remove that download if it
+    # is this item's, inside this folder, unchanged, and not a new file.
+    if not ownFolder and cur.file.len > 0 and isSafeRelative(cur.file) and
+        pathKey(cur.file).startsWith(pathKey(rel) & "/") and
+        pathKey(normRel(cur.file).relativePath(rel)) notin newSet and
+        ownerOf(root, st, m, cur.file, item.name, installing = false).len == 0 and
+        fileExists(root / cur.file) and sha256File(root / cur.file) == cur.sha256:
       removeFile(root / cur.file)
     syncDir(dest)
     st[item.name] = ItemState(version: version, sha256: treeHash(shipped), files: shipped,
@@ -233,8 +258,7 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
     if aside.len > 0:
       notes.add "kept your copies as: " & aside.mapIt(it.relativePath(root)).join(", ")
     if keptEdited.len > 0:
-      notes.add "left your edited " & keptEdited.join(", ") &
-        " (the new version no longer ships them)"
+      notes.add "left your edited " & keptEdited.join(", ")
   finally:
     if symlinkExists(stage): removeFile(stage)
     removeDir(stage)

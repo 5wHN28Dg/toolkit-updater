@@ -1,6 +1,6 @@
 ## Archive unpacking, extra checksum-file layouts, and items tracked by content.
 
-import std/[unittest, os, osproc, tables, strutils, sequtils]
+import std/[unittest, os, osproc, tables, strutils, sequtils, json]
 import zippy/ziparchives
 import toolkit_updater/[manifest, engine, adapters, state, util, archive]
 
@@ -400,3 +400,118 @@ suite "review fixes (PR 3)":
     check res[0].action == aFailed
     check "more memory than its limit" in res[0].message
     check not dirExists(root / "Tools/Bomb")
+
+suite "review fixes (PR 3, round 3)":
+  setup:
+    let root = getTempDir() / "toolkit-updater-pr3r3-" & $getCurrentProcessId()
+    removeDir(root)
+    createDir(root / dataDirName)
+    let net = FakeNet()
+    let outside = getTempDir() / "toolkit-updater-outside-" & $getCurrentProcessId()
+    removeDir(outside)
+    createDir(outside)
+  teardown:
+    removeDir(root)
+    removeDir(outside)
+
+  test "paths in state.json can't make it delete anything outside the folder":
+    writeFile(outside / "victim.txt", "secret")
+    createDir(root / "Tools/App2")
+    writeFile(root / "Tools/App2/x", "secret")
+    writeFile(root / "sibling.txt", "secret")
+    let z1 = zipOf({"app.exe": "v1"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    # Tamper with the recorded file list.
+    let rel = outside.relativePath(root / "Tools/App")
+    var j = parseFile(statePath(root))
+    for p in [rel & "/victim.txt", "../../sibling.txt", "../App2/x"]:
+      j["App"]["files"][p] = %sha256Of("secret")
+    writeFile(statePath(root), $j)
+    let z2 = zipOf({"app.exe": "v2"})
+    net.files["https://e.com/a2.zip"] = z2
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                            version = "2")), net.http, 2, Options())
+    check fileExists(outside / "victim.txt")
+    check fileExists(root / "sibling.txt")
+    check fileExists(root / "Tools/App2/x")
+
+  test "a recorded plain download outside the folder is never deleted":
+    writeFile(outside / "victim2.txt", "secret")
+    let rel = outside.relativePath(root)
+    writeFile(statePath(root), $(%*{"App": {"file": rel & "/victim2.txt",
+                                            "sha256": sha256Of("secret")}}))
+    let z = zipOf({"app.exe": "v1"})
+    net.files["https://e.com/a.zip"] = z
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a.zip", "Tools/App", z)),
+                      net.http, 1, Options())
+    check fileExists(outside / "victim2.txt")
+
+  test "a file renamed only in case between versions is not deleted":
+    let z1 = zipOf({"Readme.txt": "same", "app.exe": "v1"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    let z2 = zipOf({"README.txt": "same", "app.exe": "v2"})
+    net.files["https://e.com/a2.zip"] = z2
+    check runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                          version = "2")), net.http, 2, Options())[0].action == aUpdated
+    # On exFAT both names are one file; it must survive.
+    check fileExists(root / "Tools/App/Readme.txt")
+    check fileExists(root / "Tools/App/README.txt")
+
+  test "an interrupted first install is finished by the next run":
+    let z = zipOf({"a.txt": "a", "b/c.txt": "c"})
+    createDir(root / "Tools/App/b")
+    writeFile(root / "Tools/App/a.txt", "a") # placed before the run stopped
+    net.files["https://e.com/a.zip"] = z
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a.zip", "Tools/App", z)),
+                        net.http, 1, Options())
+    check res[0].action == aUpdated
+    check readFile(root / "Tools/App/b/c.txt") == "c"
+
+  test "a symbolic link inside the folder is refused before anything changes":
+    let z1 = zipOf({"a.txt": "1", "b.txt": "1"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    removeFile(root / "Tools/App/b.txt")
+    writeFile(outside / "b.txt", "outside")
+    createSymlink(outside / "b.txt", root / "Tools/App/b.txt")
+    let z2 = zipOf({"a.txt": "2", "b.txt": "2"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aFailed
+    check readFile(root / "Tools/App/a.txt") == "1"
+    check readFile(outside / "b.txt") == "outside"
+
+  test "a moved-aside copy never takes a name the new version ships":
+    let z1 = zipOf({"x": "A", "x.before-update": "B"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    removeFile(root / "Tools/App/x.before-update")
+    writeFile(root / "Tools/App/x", "B") # your edit
+    let z2 = zipOf({"x": "A2", "x.before-update": "B"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aUpdated
+    check readFile(root / "Tools/App/x.before-update-2") == "B"
+    check "x.before-update-2" in res[0].message
+
+  test "your edit to a file the new version didn't change is kept in place":
+    let z1 = zipOf({"app.exe": "v1", "config.ini": "defaults"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    writeFile(root / "Tools/App/config.ini", "tuned")
+    let z2 = zipOf({"app.exe": "v2", "config.ini": "defaults"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aUpdated
+    check readFile(root / "Tools/App/config.ini") == "tuned"
+    check not fileExists(root / "Tools/App/config.ini.before-update")

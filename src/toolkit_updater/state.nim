@@ -1,8 +1,8 @@
 ## What is installed on the drive right now. Lives on the drive itself, so any
 ## machine the drive is plugged into sees the same state.
 
-import std/[json, os, tables]
-import util
+import std/[json, os, sequtils, strutils, tables]
+import util, manifest
 
 type
   ItemState* = object
@@ -29,6 +29,12 @@ proc loadState*(path: string): State =
     raise newException(StateError, "state file " & path & " is not a JSON object")
   for name, node in root.pairs:
     if node.kind != JObject: continue
+    # Paths in this file are only trusted if they stay inside the root; an
+    # entry that doesn't is treated as not installed.
+    let file = node{"file"}.getStr
+    if file.len > 0 and not isSafeRelative(file):
+      result[name] = ItemState()
+      continue
     let lc = node{"last_checked"}
     result[name] = ItemState(
       version: node{"version"}.getStr,
@@ -38,7 +44,9 @@ proc loadState*(path: string): State =
       spec: node{"spec"}.getStr,
       files: (block:
         var fs: seq[(string, string)]
-        for k, v in node{"files"}.getFields: fs.add (k, v.getStr)
+        for k, v in node{"files"}.getFields:
+          if isSafeRelative(k) and k.split({'/', '\\'}).allIt(isSafeFileName(it)):
+            fs.add (k, v.getStr)
         fs),
       lastChecked: (if lc != nil and lc.kind == JInt: lc.getBiggestInt.int64 else: 0))
 

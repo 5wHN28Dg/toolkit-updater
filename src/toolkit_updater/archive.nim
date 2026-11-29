@@ -121,8 +121,8 @@ proc runChild(exe: string, args: seq[string]): string =
   if code != 0:
     let msg = output.strip
     if "out of memory" in msg or "Cannot allocate memory" in msg:
-      fail("unpacking needed more memory than its limit (the archive's size plus 4 GiB): " &
-           "a file in it is too large, or it is a zip bomb")
+      fail("unpacking needed more memory than its limit: a file in the archive is too " &
+           "large, or it is a zip bomb")
     fail(if msg.len > 0: msg.splitLines[^1]
          else: "unpacking crashed (exit code " & $code & "); the archive may be damaged")
   for line in output.splitLines:

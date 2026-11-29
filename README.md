@@ -138,13 +138,19 @@ of yours:
   edited is in the way (or a file where the new version has a folder, or the
   other way round), yours is renamed to `NAME.before-update` first, and the
   update says so.
+- If you edited a file and the new version ships it unchanged from the old
+  one, your edit stays in place.
 - A file only the previous version shipped is removed if it is unchanged;
   if you edited it, it stays.
 - Everything else in the folder (settings the app saved, plugins, empty
   folders) is left alone.
 
-If a run stops halfway, the folder holds a mix of both versions until the
-next run, which finishes the job. `verify` checks every file the install
+Every path is checked (no symbolic links) before anything is moved. If a run
+stops halfway, the folder holds a mix of both versions until the next run,
+which finishes the job; this works for a first install too. (If a newer
+release comes out before that next run, files only the interrupted version
+shipped stay behind; they're harmless.) Paths recorded in `state.json` are
+only trusted when they stay inside the root. `verify` checks every file the install
 shipped and ignores files added later.
 
 Changing an item's `extract` (or anything else about what it downloads)
