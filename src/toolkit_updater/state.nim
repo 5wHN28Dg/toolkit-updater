@@ -9,6 +9,7 @@ type
     version*: string
     sha256*: string
     file*: string        ## installed file, relative to the toolkit root
+    spec*: string        ## fingerprint of the manifest entry it was installed from
     lastChecked*: int64  ## unix seconds
 
   State* = Table[string, ItemState]
@@ -31,6 +32,7 @@ proc loadState*(path: string): State =
       version: node{"version"}.getStr,
       sha256: node{"sha256"}.getStr,
       file: node{"file"}.getStr,
+      spec: node{"spec"}.getStr,
       lastChecked: (if lc != nil and lc.kind == JInt: lc.getBiggestInt.int64 else: 0))
 
 proc saveState*(path: string, state: State) =
@@ -39,7 +41,7 @@ proc saveState*(path: string, state: State) =
   var root = newJObject()
   for name, s in state.pairs:
     root[name] = %*{"version": s.version, "sha256": s.sha256, "file": s.file,
-                    "last_checked": s.lastChecked}
+                    "spec": s.spec, "last_checked": s.lastChecked}
   createDir(path.parentDir)
   let tmp = path & ".tmp"
   writeFile(tmp, root.pretty & "\n")

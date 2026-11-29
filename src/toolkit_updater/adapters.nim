@@ -21,6 +21,10 @@ type
 proc fail(msg: string) {.noreturn.} =
   raise newException(SourceError, msg)
 
+proc checkUrl(url, what: string) =
+  if hasControlChars(url): fail(what & " URL contains control characters")
+  if not url.startsWith("https://"): fail(what & " URL is not https: " & url)
+
 proc githubApiUrl*(repo: string): string =
   "https://api.github.com/repos/" & repo & "/releases/latest"
 
@@ -50,6 +54,7 @@ proc resolveGithub(item: Item, http: Http): Resolved =
   result.fileName = asset{"name"}.getStr
   result.url = asset{"browser_download_url"}.getStr
   if result.url.len == 0: fail("asset " & result.fileName & " has no download URL")
+  checkUrl(result.url, "download")
 
   # GitHub publishes a SHA-256 per asset ("digest": "sha256:...").
   let digest = asset{"digest"}.getStr
@@ -59,7 +64,9 @@ proc resolveGithub(item: Item, http: Http): Resolved =
     if sumsMatches.len != 1:
       fail("\"" & item.checksumAsset & "\" must match exactly one asset, matched " &
            $sumsMatches.len)
-    let sums = http.getText(sumsMatches[0]{"browser_download_url"}.getStr)
+    let sumsUrl = sumsMatches[0]{"browser_download_url"}.getStr
+    checkUrl(sumsUrl, "checksum")
+    let sums = http.getText(sumsUrl)
     result.sha256 = findInSums(sums, result.fileName)
     if result.sha256.len == 0:
       fail(result.fileName & " is not listed in " & sumsMatches[0]{"name"}.getStr)

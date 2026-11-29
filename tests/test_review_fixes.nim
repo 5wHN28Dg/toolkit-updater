@@ -145,3 +145,101 @@ suite "review fixes":
   test "CLI: verify --only with an unknown name fails":
     writeFile(manifestPath(root), "{\"items\":[" & urlItem("X", "x.iso", "x") & "]}")
     check cli.run(@["verify", "--root:" & root, "--only:Nope"]) == 2
+
+suite "review round 2 fixes":
+  setup:
+    let root = getTempDir() / "toolkit-updater-fixes2-" & $getCurrentProcessId()
+    removeDir(root)
+    createDir(root / dataDirName)
+    let net = FakeNet()
+    net.files["https://e.com/X.iso"] = "x"
+  teardown:
+    removeDir(root)
+
+  test "control characters in URLs and repos are refused, not a crash":
+    check expectManifestError("{\"items\":[{\"name\":\"x\",\"type\":\"url\",\"url\":\"https://e.com/a\\nb.iso\"," &
+      "\"version\":\"1\",\"path\":\"a\",\"sha256\":\"" & sha256Of("a") & "\"}]}", "control")
+    check expectManifestError("""{"items":[{"name":"x","type":"github_release","repo":"o/t\r",
+      "asset":"*","path":"a"}]}""", "control")
+    let m = parseManifest("""{"items":[{"name":"T","type":"github_release","repo":"o/t",
+      "asset":"t.iso","path":"t.iso"}]}""")
+    net.texts[githubApiUrl("o/t")] = $(%*{"tag_name": "v1", "assets": [
+      {"name": "t.iso", "browser_download_url": "https://dl/t\n.iso",
+       "digest": "sha256:" & sha256Of("t")}]})
+    net.files["https://dl/t\n.iso"] = "t"
+    let res = runUpdate(root, m, net.http, 1, Options())
+    check res[0].action == aFailed
+    check "control" in res[0].message
+
+  test "GitHub download URLs must be https":
+    let m = parseManifest("""{"items":[{"name":"T","type":"github_release","repo":"o/t",
+      "asset":"t.iso","path":"t.iso"}]}""")
+    net.texts[githubApiUrl("o/t")] = $(%*{"tag_name": "v1", "assets": [
+      {"name": "t.iso", "browser_download_url": "http://dl/t.iso",
+       "digest": "sha256:" & sha256Of("t")}]})
+    net.files["http://dl/t.iso"] = "t"
+    let res = runUpdate(root, m, net.http, 1, Options())
+    check res[0].action == aFailed
+    check "https" in res[0].message
+
+  test "paths differing only in non-ASCII case are the same file":
+    check samePath("isos/Über-1.iso", "isos/über-1.iso")
+    check expectManifestError("{\"items\":[" & urlItem("A", "isos/Ä.iso", "a") & "," &
+                              urlItem("B", "isos/ä.iso", "b") & "]}", "same file")
+
+  test "trailing dots and spaces in path parts are refused":
+    check expectManifestError("{\"items\":[" & urlItem("X", ".toolkit-updater./state.json", "x") & "]}", "relative")
+    check expectManifestError("{\"items\":[" & urlItem("X", "isos /x.iso", "x") & "]}", "relative")
+    check expectManifestError("{\"items\":[" & urlItem("X", "isos/x.iso.", "x") & "]}", "relative")
+    check not isSafeFileName("t.iso.")
+    check not isSafeFileName("t.iso ")
+
+  test "an item removed from the manifest does not block its file":
+    discard runUpdate(root, manifestOf(urlItem("X", "isos/x.iso", "x")), net.http, 1, Options())
+    net.files["https://e.com/Y.iso"] = "x"
+    let res = runUpdate(root, manifestOf(urlItem("Y", "isos/x.iso", "x")), net.http, 2, Options())
+    check res[0].action == aUpdated
+
+  test "old file is kept when it is another item's manifest path":
+    createDir(root / "isos")
+    writeFile(root / "isos/y.iso", "y")
+    saveState(statePath(root), {"X": ItemState(version: "0", file: "isos/y.iso")}.toTable)
+    net.files["https://e.com/Y.iso"] = "y"
+    var m = manifestOf(urlItem("X", "isos/x.iso", "x"), urlItem("Y", "isos/y.iso", "y"))
+    m.items[1].checkEveryHours = 0
+    # Only run X, so Y never (re)installs its file.
+    let res = runUpdate(root, m, net.http, 1, Options(only: "X"))
+    check res[0].action == aUpdated
+    check fileExists(root / "isos/y.iso")
+
+  test "check reports an ownership conflict the same way update would":
+    net.files["https://e.com/B.iso"] = "x"
+    let ma = manifestOf(urlItem("X", "isos", "x", key = "dir"))
+    discard runUpdate(root, ma, net.http, 1, Options())
+    # B wants X's file by path.
+    let mb = manifestOf(urlItem("X", "isos", "x", key = "dir"), urlItem("B", "isos/X.iso", "x"))
+    check runUpdate(root, mb, net.http, 2, Options(dryRun: true))[1].action == aFailed
+
+  test "manifest changes are not hidden by check_every_hours":
+    var m = manifestOf(urlItem("X", "x.iso", "x"))
+    m.items[0].checkEveryHours = 24
+    check runUpdate(root, m, net.http, 1000, Options())[0].action == aUpdated
+    net.files["https://e.com/X.iso"] = "x2"
+    var m2 = manifestOf(urlItem("X", "x.iso", "x2", version = "2"))
+    m2.items[0].checkEveryHours = 24
+    let res = runUpdate(root, m2, net.http, 1000 + 3600, Options())
+    check res[0].action == aUpdated
+    check readFile(root / "x.iso") == "x2"
+    # Unchanged manifest within the interval is still skipped.
+    check runUpdate(root, m2, net.http, 1000 + 7200, Options())[0].action == aSkipped
+
+  test "verify reports an unreadable file and keeps going":
+    net.files["https://e.com/B.iso"] = "b"
+    let m = manifestOf(urlItem("X", "x.iso", "x"), urlItem("B", "b.iso", "b"))
+    discard runUpdate(root, m, net.http, 1, Options())
+    setFilePermissions(root / "x.iso", {}) # unreadable
+    let res = verifyInstalled(root, m)
+    setFilePermissions(root / "x.iso", {fpUserRead, fpUserWrite})
+    check res.len == 2
+    check not res[0].ok
+    check res[1].ok

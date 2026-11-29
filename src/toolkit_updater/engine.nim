@@ -2,7 +2,7 @@
 ## differs from what is installed, download into the cache, verify, and move it
 ## into place. A file is only ever replaced by a fully downloaded, verified one.
 
-import std/[os, tables]
+import std/[os, sets, tables]
 import manifest, state, adapters, util
 
 type
@@ -41,23 +41,40 @@ proc targetFile(item: Item, r: Resolved): string =
   if item.path.len > 0: normRel(item.path)
   else: normRel(item.dir & "/" & r.fileName)
 
-proc ownerOf(st: State, rel, exceptName: string): string =
-  ## Name of another item whose installed file is `rel`, or "".
+proc ownerOf(st: State, m: Manifest, rel, exceptName: string): string =
+  ## Name of another current item that owns `rel` (its manifest `path`, or
+  ## the file it has installed), or "". Items no longer in the manifest
+  ## don't count, so renaming an item doesn't lock its file.
+  var names: HashSet[string]
+  for it in m.items:
+    names.incl it.name
+    if it.name != exceptName and it.path.len > 0 and samePath(it.path, rel):
+      return it.name
   for name, s in st.pairs:
-    if name != exceptName and s.file.len > 0 and samePath(s.file, rel):
+    if name != exceptName and name in names and s.file.len > 0 and samePath(s.file, rel):
       return name
   ""
+
+proc specOf(item: Item): string =
+  ## Fingerprint of a manifest entry; when it changes, check again right away.
+  sha256Of($item.kind & "\0" & item.repo & "\0" & item.asset & "\0" &
+           item.checksumAsset & "\0" & item.url & "\0" & item.version & "\0" &
+           item.sha256 & "\0" & item.checksumUrl & "\0" & pathKey(item.path) & "\0" &
+           pathKey(item.dir) & "\0" & $item.allowUnverified)
 
 proc isSameFile(a, b: string): bool =
   try: sameFile(a, b) except OSError: false
 
-proc install(root: string, item: Item, r: Resolved, st: var State,
+proc checkOwner(st: State, m: Manifest, rel, name: string) =
+  let owner = ownerOf(st, m, rel, name)
+  if owner.len > 0:
+    raise newException(SourceError, rel & " belongs to item \"" & owner & "\"")
+
+proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
              http: Http, now: int64): Outcome =
   let rel = targetFile(item, r)
   let dest = root / rel
-  let owner = ownerOf(st, rel, item.name)
-  if owner.len > 0:
-    raise newException(SourceError, rel & " belongs to item \"" & owner & "\"")
+  checkOwner(st, m, rel, item.name)
   let part = cacheDir(root) / cacheName(item.name)
   createDir(cacheDir(root))
   if fileExists(part): removeFile(part)
@@ -78,10 +95,11 @@ proc install(root: string, item: Item, r: Resolved, st: var State,
     let oldPath = root / old.file
     if old.file.len > 0 and not samePath(old.file, rel) and isSafeRelative(old.file) and
         samePath(parentDir(normRel(old.file)), parentDir(rel)) and
-        ownerOf(st, old.file, item.name).len == 0 and
+        ownerOf(st, m, old.file, item.name).len == 0 and
         fileExists(oldPath) and not isSameFile(oldPath, dest):
       removeFile(oldPath)
-    st[item.name] = ItemState(version: r.version, sha256: got, file: rel, lastChecked: now)
+    st[item.name] = ItemState(version: r.version, sha256: got, file: rel,
+                              spec: specOf(item), lastChecked: now)
     result = Outcome(name: item.name, action: aUpdated, fromVersion: old.version,
                      toVersion: r.version)
     if r.sha256.len == 0:
@@ -89,15 +107,16 @@ proc install(root: string, item: Item, r: Resolved, st: var State,
   finally:
     if fileExists(part): removeFile(part)
 
-proc processItem(root: string, item: Item, st: var State, http: Http,
+proc processItem(root: string, m: Manifest, item: Item, st: var State, http: Http,
                  now: int64, opts: Options): Outcome =
   let cur = st.getOrDefault(item.name)
   let installed = cur.file.len > 0 and fileExists(root / cur.file)
   # A last check in the future (wrong clock) or before 1970 counts as stale.
   let age = if cur.lastChecked <= 0 or cur.lastChecked > now: high(int64)
             else: now - cur.lastChecked
+  # Skip only if the manifest entry is unchanged since the last check.
   if not opts.force and item.checkEveryHours > 0 and installed and
-      age < int64(item.checkEveryHours) * 3600:
+      cur.spec == specOf(item) and age < int64(item.checkEveryHours) * 3600:
     return Outcome(name: item.name, action: aSkipped, fromVersion: cur.version)
 
   let r = resolve(item, http)
@@ -106,12 +125,14 @@ proc processItem(root: string, item: Item, st: var State, http: Http,
   if installed and sameTarget and sameBytes and cur.version == r.version:
     if not opts.dryRun:
       st[item.name].lastChecked = now
+      st[item.name].spec = specOf(item)
     return Outcome(name: item.name, action: aUpToDate, fromVersion: cur.version,
                    toVersion: r.version)
   if opts.dryRun:
+    checkOwner(st, m, targetFile(item, r), item.name)
     return Outcome(name: item.name, action: aWouldUpdate, fromVersion: cur.version,
                    toVersion: r.version)
-  install(root, item, r, st, http, now)
+  install(root, m, item, r, st, http, now)
 
 proc runUpdate*(root: string, m: Manifest, http: Http, now: int64,
                 opts: Options): seq[Outcome] =
@@ -121,14 +142,19 @@ proc runUpdate*(root: string, m: Manifest, http: Http, now: int64,
     if opts.only.len > 0 and item.name != opts.only: continue
     found = true
     let o =
-      try: processItem(root, item, st, http, now, opts)
+      try: processItem(root, m, item, st, http, now, opts)
       except CatchableError as e:
         Outcome(name: item.name, action: aFailed,
                 fromVersion: st.getOrDefault(item.name).version, message: e.msg)
     result.add o
     # Save after every item so an interrupted run keeps finished work.
     if not opts.dryRun:
-      saveState(statePath(root), st)
+      try:
+        saveState(statePath(root), st)
+      except CatchableError as e:
+        result.add Outcome(name: "(state file)", action: aFailed,
+                           message: "could not save state, stopping: " & e.msg)
+        return
   if not found:
     result.add Outcome(name: opts.only, action: aFailed, message: "no such item in the manifest")
 
@@ -148,8 +174,15 @@ proc verifyInstalled*(root: string, m: Manifest, only = ""): seq[VerifyResult] =
       result.add VerifyResult(name: item.name, ok: false, message: "not installed")
     elif not fileExists(root / s.file):
       result.add VerifyResult(name: item.name, file: s.file, ok: false, message: "file missing")
-    elif sha256File(root / s.file) != s.sha256:
-      result.add VerifyResult(name: item.name, file: s.file, ok: false,
-                              message: "hash differs from when it was installed")
     else:
-      result.add VerifyResult(name: item.name, file: s.file, ok: true)
+      let got =
+        try: sha256File(root / s.file)
+        except CatchableError as e:
+          result.add VerifyResult(name: item.name, file: s.file, ok: false,
+                                  message: "cannot read: " & e.msg)
+          continue
+      if got != s.sha256:
+        result.add VerifyResult(name: item.name, file: s.file, ok: false,
+                                message: "hash differs from when it was installed")
+      else:
+        result.add VerifyResult(name: item.name, file: s.file, ok: true)

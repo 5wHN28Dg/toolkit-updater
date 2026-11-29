@@ -1,19 +1,23 @@
 ## Small pure helpers: glob matching, hashing, checksum-file parsing.
 
-import std/[sequtils, strutils, uri]
+import std/[os, sequtils, strutils, uri]
 import checksums/sha2
 when defined(posix): import std/posix
 
 proc syncFile*(path: string) =
   ## Force a file's data onto the drive, so a later rename can't land first.
+  ## Raises if the drive reports a write error.
   when defined(posix):
     let fd = posix.open(path.cstring, O_RDONLY)
-    if fd >= 0:
-      discard fsync(fd)
-      discard posix.close(fd)
+    if fd < 0: raiseOSError(osLastError(), path)
+    let rc = fsync(fd)
+    let err = osLastError()
+    discard posix.close(fd)
+    if rc != 0: raiseOSError(err, path)
 
 proc syncDir*(path: string) =
-  ## Force a folder's entries (renames, new files) onto the drive.
+  ## Force a folder's entries (renames, new files) onto the drive. Best
+  ## effort: some filesystems don't support syncing folders.
   when defined(posix):
     let fd = posix.open(path.cstring, O_RDONLY)
     if fd >= 0:
@@ -89,4 +93,5 @@ proc isSafeFileName*(name: string): bool =
   ## A plain file name we are willing to create: no folders, no names that
   ## exFAT/FAT (which most USB drives use) would reject.
   name.len > 0 and name.len <= 255 and name notin [".", ".."] and
+    name[^1] notin {'.', ' '} and
     not name.anyIt(it in {'/', '\\', ':', '*', '?', '"', '<', '>', '|'} or ord(it) < 32)

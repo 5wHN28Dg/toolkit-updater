@@ -1,6 +1,6 @@
 ## The manifest: the single list of everything the toolkit drive should hold.
 
-import std/[json, os, sets, strutils]
+import std/[json, os, sets, strutils, unicode]
 
 type
   SourceKind* = enum
@@ -45,9 +45,17 @@ proc normRel*(p: string): string =
     if part.len > 0 and part != ".": parts.add part
   parts.join("/")
 
-proc samePath*(a, b: string): bool =
-  ## USB drives are usually exFAT/FAT, which ignore letter case.
-  cmpIgnoreCase(normRel(a), normRel(b)) == 0
+proc pathKey*(p: string): string =
+  ## Comparison key for a path. USB drives are usually exFAT/FAT, which
+  ## ignore letter case (including non-ASCII letters).
+  unicode.toLower(normRel(p))
+
+proc samePath*(a, b: string): bool = pathKey(a) == pathKey(b)
+
+proc hasControlChars*(s: string): bool =
+  for c in s:
+    if ord(c) < 32 or ord(c) == 127: return true
+  false
 
 proc isSafeRelative*(p: string): bool =
   ## True when `p` stays inside the toolkit root (not absolute, no `..`) and
@@ -56,9 +64,14 @@ proc isSafeRelative*(p: string): bool =
     return false
   if p.len >= 2 and p[1] == ':': # Windows drive letter
     return false
+  if hasControlChars(p): return false
   let parts = normRel(p).split('/')
   if parts == @[""] or ".." in parts or cmpIgnoreCase(parts[0], dataDirName) == 0:
     return false
+  # Windows and the Linux exFAT driver drop trailing dots and spaces, which
+  # would let two different spellings name one file.
+  for part in parts:
+    if part[^1] in {'.', ' '}: return false
   true
 
 proc str(node: JsonNode, key, ctx: string, required = false): string =
@@ -69,6 +82,7 @@ proc str(node: JsonNode, key, ctx: string, required = false): string =
   if v.kind != JString: fail(ctx & ": \"" & key & "\" must be a string")
   result = v.getStr
   if required and result.len == 0: fail(ctx & ": \"" & key & "\" is empty")
+  if hasControlChars(result): fail(ctx & ": \"" & key & "\" contains control characters")
 
 proc parseItem(node: JsonNode, index: int): Item =
   var ctx = "item " & $(index + 1)
@@ -89,7 +103,7 @@ proc parseItem(node: JsonNode, index: int): Item =
   for p in [result.path, result.dir]:
     if p.len > 0 and not isSafeRelative(p):
       fail(ctx & ": \"" & p & "\" must be relative to the toolkit root, not use .., " &
-           "and not point into " & dataDirName)
+           "not end a name with a dot or space, and not point into " & dataDirName)
   result.path = normRel(result.path)
   result.dir = normRel(result.dir)
 
@@ -142,7 +156,7 @@ proc parseManifest*(text: string): Manifest =
     if item.name in seen: fail("item name \"" & item.name & "\" is used twice")
     seen.incl item.name
     if item.path.len > 0:
-      let key = item.path.toLowerAscii
+      let key = pathKey(item.path)
       if key in targets:
         fail("item \"" & item.name & "\": another item already writes the same file " &
              item.path)
