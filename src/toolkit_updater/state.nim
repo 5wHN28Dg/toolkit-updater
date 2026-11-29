@@ -7,7 +7,8 @@ import util
 type
   ItemState* = object
     version*: string
-    sha256*: string
+    sha256*: string      ## hash of what is installed (a file, or a whole unpacked folder)
+    sourceSha256*: string ## hash of the download it came from
     file*: string        ## installed file, relative to the toolkit root
     spec*: string        ## fingerprint of the manifest entry it was installed from
     lastChecked*: int64  ## unix seconds
@@ -31,6 +32,7 @@ proc loadState*(path: string): State =
     result[name] = ItemState(
       version: node{"version"}.getStr,
       sha256: node{"sha256"}.getStr,
+      sourceSha256: node{"source_sha256"}.getStr,
       file: node{"file"}.getStr,
       spec: node{"spec"}.getStr,
       lastChecked: (if lc != nil and lc.kind == JInt: lc.getBiggestInt.int64 else: 0))
@@ -40,7 +42,7 @@ proc saveState*(path: string, state: State) =
   ## unplugged drive never leaves a half-written state file.
   var root = newJObject()
   for name, s in state.pairs:
-    root[name] = %*{"version": s.version, "sha256": s.sha256, "file": s.file,
+    root[name] = %*{"version": s.version, "sha256": s.sha256, "source_sha256": s.sourceSha256, "file": s.file,
                     "spec": s.spec, "last_checked": s.lastChecked}
   createDir(path.parentDir)
   let tmp = path & ".tmp"

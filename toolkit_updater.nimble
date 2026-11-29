@@ -12,3 +12,4 @@ namedBin["toolkit_updater"] = "toolkit-updater"
 
 requires "nim >= 2.4.0"
 requires "checksums >= 0.2.0"
+requires "zippy >= 0.10.20"

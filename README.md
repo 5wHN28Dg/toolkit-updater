@@ -93,7 +93,7 @@ The release tag is the version.
 | field | meaning |
 |---|---|
 | `url` | direct download link; must be `https://`, or `http://` with `sha256` set |
-| `version` | the version you pinned; change it (and the URL) to upgrade |
+| `version` | the version you pinned; change it (and the URL) to upgrade. Leave it out for a link that always serves the latest file (e.g. Sysinternals): every `update` then downloads it and installs it when its bytes changed, and `check` can't tell whether it changed |
 | `checksum_url` | optional `https://` checksum file listing the download's file name |
 
 ### Common fields
@@ -103,6 +103,26 @@ The release tag is the version.
 | `sha256` | expected hash; when set, it overrides any upstream checksum. On a `github_release` item this pins one release: the next release will fail the check until you update or remove it |
 | `check_every_hours` | skip the upstream check if the last one was this recent (0 = always, max 87600). Editing what the item downloads or where it goes makes the next run check it right away |
 | `allow_unverified` | install even when no checksum is available (off by default) |
+| `checksum_name` | the name to look up in the checksum file, when it differs from the download's name (e.g. `w64/putty.exe`) |
+| `extract` | unpack a `.zip` download (needs `dir`): `"all"` unpacks everything into `dir`, or a file name pattern like `"*.iso"` takes just that one file out |
+
+Checksum files may use the `sha256sum` layout (`HASH  name`), the BSD one
+(`SHA256 (name) = HASH`) or OpenSSL's (`SHA256(name)= HASH`). A name listed
+under a folder (`w64/putty.exe`) is found by its file name when that's
+unambiguous; otherwise set `checksum_name`.
+
+### Unpacking archives
+
+The zip is verified first, then unpacked into a staging folder, then swapped
+in for the previous version in one step, so a bad archive leaves the installed
+version alone. With `"extract": "all"`, if every file in the zip sits in one
+top-level folder (`app-1.2/...`), that folder is dropped. The item owns its
+whole `dir`: nothing else may install into it, the tool refuses to unpack into
+a folder that already holds files it didn't install, and every upgrade
+replaces the folder's contents, so don't keep your own files there. Entries
+that would land outside the folder are refused before anything is written,
+and an archive that unpacks to more than 16 GiB is refused. `verify` hashes
+the whole folder.
 
 Without a checksum from GitHub, a checksum file, or `sha256`, an item is
 refused unless `allow_unverified` is `true`.
@@ -110,5 +130,5 @@ refused unless `allow_unverified` is `true`.
 ## Not done yet
 
 Adapters for distro ISO channels (for example "latest Ubuntu LTS") and Windows
-ISOs, unpacking archives, parallel downloads, GPG signature checks, and
-cleaning up files that are no longer in the manifest.
+ISOs, archive formats other than zip, parallel downloads, GPG signature
+checks, and cleaning up files that are no longer in the manifest.
