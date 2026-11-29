@@ -87,18 +87,22 @@ proc parseSumsLine(line: string): (string, string) =
 proc headingAlgorithm(line: string): string =
   ## For a section heading in a multi-algorithm checksum file ("### B3SUMS:",
   ## "# SHA-256 checksums", "SHA256SUMS:"), the algorithm it names, such as
-  ## "SHA256" or "BLAKE3"; "" for any other line.
+  ## "SHA256" or "B3"; "" for any other line. The whole line must be just an
+  ## algorithm name and an optional word like SUMS, so a comment that merely
+  ## mentions an algorithm ("# MD5 is deprecated") is not a heading.
   var norm = ""
   for c in line.toUpperAscii:
     if c in {'A'..'Z', '0'..'9'}: norm.add c
-  # Longest names first, so "SHA256" isn't read as "SHA2".
+  if norm.endsWith("TXT"): norm.setLen(norm.len - 3)
   const names = ["SHA3512", "SHA3384", "SHA3256", "SHA3224", "SHA2512", "SHA2384",
                  "SHA2256", "SHA2224", "SHA512", "SHA384", "SHA256", "SHA224", "SHA1",
                  "BLAKE2B", "BLAKE2S", "BLAKE3", "BLAKE2", "CRC32", "XXH64", "XXH3",
                  "MD5", "B2", "B3"]
+  const words = ["", "SUM", "SUMS", "CHECKSUM", "CHECKSUMS", "HASH", "HASHES"]
   for n in names:
-    if norm.startsWith(n):
-      return if n == "SHA2256": "SHA256" else: n
+    for w in words:
+      if norm == n & w:
+        return if n == "SHA2256": "SHA256" else: n
   ""
 
 proc findInSums*(text, fileName: string): string =
