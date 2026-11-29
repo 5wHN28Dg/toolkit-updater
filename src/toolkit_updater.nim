@@ -79,7 +79,7 @@ proc runCommand(command, root, only: string, force: bool): int =
   let opts = Options(force: force or command == "check",
                      dryRun: command == "check", only: only)
   var failed = 0
-  let unpacker = isolatedUnpacker(getAppFilename())
+  let unpacker = isolatedUnpacker(selfExe())
   for o in runUpdate(root, m, newHttp(), getTime().toUnix, opts, unpacker):
     var line = alignLeft(o.name, 28) & " " & $o.action
     if o.action in {aUpdated, aWouldUpdate}:

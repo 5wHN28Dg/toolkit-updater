@@ -112,29 +112,40 @@ Checksum files may use the `sha256sum` layout (`HASH  name`), the BSD one
 under a folder (`w64/putty.exe`) is found by its file name when that's
 unambiguous; otherwise set `checksum_name`.
 
+Without a checksum from GitHub, a checksum file, or `sha256`, an item is
+refused unless `allow_unverified` is `true`.
+
 ### Unpacking archives
 
-The zip is verified first, then unpacked into a staging folder, then swapped
-in for the previous version, so a bad archive leaves the installed version
-alone. The swap is two renames; if the drive is pulled between them, the next
-run puts the previous version back first.
-
-Unpacking runs in a separate copy of the updater whose memory is capped
-(4 GiB of address space, which allows single files up to roughly 3 GB). A
-damaged archive or a zip bomb then only fails its own item. Entries that
-would land outside the folder are refused before anything is written, and an
-archive that unpacks to more than 16 GiB in total is refused.
+The zip is verified first and unpacked into a staging folder. Unpacking runs
+in a separate copy of the updater whose memory is capped (the archive's size
+plus 4 GiB, which allows single files up to roughly 2 GB), so a damaged
+archive or a zip bomb only fails its own item. Entries that would land outside
+the folder are refused before anything is written, and an archive that
+unpacks to more than 16 GiB in total is refused.
 
 With `"extract": "all"`, if every file in the zip sits in one top-level
 folder (`app-1.2/...`), that folder is dropped. The item owns its whole
-`dir`: nothing else may install into it, and the tool refuses to unpack into
-a folder that already holds files it didn't install (other than the item's
-own previous download). On upgrade, files that weren't part of the previous
-version (settings or plugins the app or you added) are carried over into the
-new one; files the previous version shipped are replaced, and if the new
-version ships a file with the same name as one you added, the new one wins
-and the update says so. `verify` checks every file the install shipped and
-ignores files added later.
+`dir`: nothing else may install into it, the tool refuses to unpack into a
+folder that already holds files it didn't install (other than the item's own
+previous download), and it refuses a `dir` that is or goes through a symbolic
+link.
+
+Upgrades update the folder in place, file by file, and never delete anything
+of yours:
+
+- Each file of the new version is moved into place. If a file you added or
+  edited is in the way (or a file where the new version has a folder, or the
+  other way round), yours is renamed to `NAME.before-update` first, and the
+  update says so.
+- A file only the previous version shipped is removed if it is unchanged;
+  if you edited it, it stays.
+- Everything else in the folder (settings the app saved, plugins, empty
+  folders) is left alone.
+
+If a run stops halfway, the folder holds a mix of both versions until the
+next run, which finishes the job. `verify` checks every file the install
+shipped and ignores files added later.
 
 Changing an item's `extract` (or anything else about what it downloads)
 reinstalls it on the next run, even without a new version.

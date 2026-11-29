@@ -125,85 +125,118 @@ proc placeFile(root: string, m: Manifest, item: Item, st: var State, src, rel,
     except OSError as e:
       notes.add "could not remove previous version " & old.file & ": " & e.msg
 
-proc swapPaths(root: string, item: Item): (string, string, string) =
-  ## The item's folder, its staging folder, and where the previous version
-  ## waits during the swap.
-  let base = cacheDir(root) / cacheBase(item.name)
-  (root / normRel(item.dir), base & ".new", base & ".old")
+proc throughSymlink(root, rel: string): bool =
+  ## True when any part of root/rel below the root is a symbolic link.
+  var p = root
+  for part in normRel(rel).split('/'):
+    p = p / part
+    if symlinkExists(p): return true
+  false
 
-proc recoverSwap(root: string, item: Item, st: State) =
-  ## If an earlier run stopped between moving the old folder aside and moving
-  ## the new one in, put the old folder back.
-  if item.extract != "all": return
-  let (dest, _, previous) = swapPaths(root, item)
-  if samePath(st.getOrDefault(item.name).file, item.dir) and not existsAt(dest) and
-      dirExists(previous):
-    createDir(dest.parentDir)
-    moveDir(previous, dest)
+proc moveAside(path: string): string =
+  ## Renames a file or folder of yours that is in the way to
+  ## NAME.before-update (or NAME.before-update-2, ...) and returns the new path.
+  result = path & ".before-update"
+  var n = 2
+  while existsAt(result) or symlinkExists(result):
+    result = path & ".before-update-" & $n
+    inc n
+  if dirExists(path): moveDir(path, result) else: moveFile(path, result)
+
+proc pruneEmpty(dir, stopAt: string) =
+  ## Removes `dir` and its parents up to `stopAt` while they are empty.
+  var d = dir
+  while d.len > stopAt.len and d.startsWith(stopAt) and dirExists(d) and
+      not symlinkExists(d):
+    for _ in walkDir(d): return
+    removeDir(d)
+    d = d.parentDir
 
 proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
                  version, sourceHash: string, now: int64, notes: var seq[string],
                  unpacker: Unpacker) =
-  ## Unpacks a verified archive into a staging folder, carries over files that
-  ## the previous version didn't ship (settings, plugins), then swaps it in.
-  ## The folder must be new, empty, this item's own, or hold only this item's
-  ## previous plain download.
+  ## Unpacks a verified archive into a staging folder, then updates the item's
+  ## folder in place, file by file. Nothing of yours is deleted: a file you
+  ## added or edited that is in the way is renamed to NAME.before-update, and
+  ## a file the old version shipped is removed only if it is unchanged and the
+  ## new version doesn't ship it. If the run stops halfway, the next run
+  ## finishes the job (files already at the new version are skipped).
   let rel = normRel(item.dir)
-  let (dest, stage, previous) = swapPaths(root, item)
+  let dest = root / rel
   checkOwner(root, st, m, item, rel)
-  let cur = st.getOrDefault(item.name)
-  let ownFolder = samePath(cur.file, rel)
+  if throughSymlink(root, rel):
+    raise newException(SourceError, rel & " is (or is inside) a symbolic link; refusing to " &
+      "update through it")
   if fileExists(dest):
     raise newException(SourceError, rel & " is a file, not a folder")
+  let cur = st.getOrDefault(item.name)
+  let ownFolder = samePath(cur.file, rel)
   if dirExists(dest) and not ownFolder:
-    for f in walkDirRec(dest, relative = true):
-      if not samePath(rel & "/" & f.replace('\\', '/'), cur.file):
+    for f in walkDirRec(dest, yieldFilter = {pcFile, pcLinkToFile, pcDir, pcLinkToDir},
+                        relative = true):
+      if not samePath(rel & "/" & f, cur.file):
         raise newException(SourceError, rel & " already has files that this item didn't " &
           "install; empty or move that folder first")
+  let stage = cacheDir(root) / cacheBase(item.name) & ".new"
+  if symlinkExists(stage): removeFile(stage)
   removeDir(stage)
-  if dirExists(previous):
-    if not dirExists(dest):
-      raise newException(SourceError, "an interrupted update left the previous version in " &
-        previous & "; move it back to " & rel & " by hand")
-    removeDir(previous) # stale leftover of a finished swap
   try:
     unpacker.all(zipPath, stage)
     let shipped = fileHashes(stage)
-    if ownFolder and dirExists(dest):
-      let oldShipped = toHashSet(cur.files.mapIt(pathKey(it[0])))
-      let newShipped = toHashSet(shipped.mapIt(pathKey(it[0])))
-      var kept = 0
-      for f in walkDirRec(dest, relative = true):
-        let r = f.replace('\\', '/')
-        if pathKey(r) in oldShipped: continue
-        if pathKey(r) in newShipped:
-          notes.add "the new version replaced " & r & ", which was added after the last install"
-          continue
-        createDir((stage / r).parentDir)
-        copyFile(dest / r, stage / r)
-        inc kept
-      if kept > 0:
-        notes.add "kept " & $kept & " file(s) added since the last install"
-    syncDir(stage)
-    createDir(dest.parentDir)
-    if dirExists(dest):
-      moveDir(dest, previous)
-      try:
-        moveDir(stage, dest)
-      except OSError:
-        moveDir(previous, dest) # put the old version back
-        raise
-    else:
-      moveDir(stage, dest)
-    syncDir(dest.parentDir)
+    var newSet: HashSet[string]
+    for (r, _) in shipped: newSet.incl r
+    var before: Table[string, string] # what the previous version shipped
+    if ownFolder:
+      for (r, h) in cur.files: before[r] = h
+    var aside, keptEdited: seq[string]
+    createDir(dest)
+    # 1. Put each new file in place.
+    for (r, h) in shipped:
+      var p = dest
+      let parts = r.split('/')
+      for part in parts[0 ..< ^1]:
+        p = p / part
+        if symlinkExists(p):
+          raise newException(SourceError, rel & "/" & r & " goes through a symbolic link")
+        if fileExists(p): aside.add moveAside(p)
+        if not dirExists(p): createDir(p)
+      let target = dest / r
+      if symlinkExists(target):
+        raise newException(SourceError, rel & "/" & r & " is a symbolic link")
+      if dirExists(target):
+        aside.add moveAside(target)
+      elif fileExists(target):
+        let present = sha256File(target)
+        if present == h: continue # already this version (e.g. an interrupted run)
+        if before.getOrDefault(r) != present: # added or edited by you
+          aside.add moveAside(target)
+      moveFile(stage / r, target)
+    # 2. Remove files only the previous version shipped, if still unchanged.
+    for (r, h) in cur.files:
+      if not ownFolder or r in newSet: continue
+      let t = dest / r
+      if throughSymlink(root, rel & "/" & r) or not fileExists(t): continue
+      if sha256File(t) == h:
+        removeFile(t)
+        pruneEmpty(t.parentDir, dest)
+      else:
+        keptEdited.add r
+    # 3. Turning a plain download into a folder: remove that download.
+    if not ownFolder and cur.file.len > 0 and fileExists(root / cur.file) and
+        normRel(cur.file).relativePath(rel) notin newSet and
+        sha256File(root / cur.file) == cur.sha256:
+      removeFile(root / cur.file)
+    syncDir(dest)
     st[item.name] = ItemState(version: version, sha256: treeHash(shipped), files: shipped,
                               sourceSha256: sourceHash, file: rel, spec: specOf(item),
                               lastChecked: now)
-    try:
-      removeDir(previous)
-    except OSError as e:
-      notes.add "could not remove the previous version's files: " & e.msg
+    if aside.len > 0:
+      notes.add "kept your copies as: " & aside.mapIt(it.relativePath(root)).join(", ")
+    if keptEdited.len > 0:
+      notes.add "left your edited " & keptEdited.join(", ") &
+        " (the new version no longer ships them)"
   finally:
+    if symlinkExists(stage): removeFile(stage)
     removeDir(stage)
 
 proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
@@ -252,7 +285,6 @@ proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
 
 proc processItem(root: string, m: Manifest, item: Item, st: var State, http: Http,
                  unpacker: Unpacker, now: int64, opts: Options): Outcome =
-  if not opts.dryRun: recoverSwap(root, item, st)
   let cur = st.getOrDefault(item.name)
   let installed = cur.file.len > 0 and existsAt(root / cur.file)
   # A last check in the future (wrong clock) or before 1970 counts as stale.

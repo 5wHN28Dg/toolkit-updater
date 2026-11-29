@@ -111,15 +111,30 @@ proc inProcessUnpacker*(): Unpacker =
 proc runChild(exe: string, args: seq[string]): string =
   let p = startProcess(exe, args = args, options = {poStdErrToStdOut})
   defer: p.close()
-  let output = p.outputStream.readAll()
+  # Keep only the end of the output, however much the child prints.
+  var output = ""
+  let s = p.outputStream
+  while not s.atEnd:
+    output.add s.readStr(65536)
+    if output.len > 65536: output = output[^65536 .. ^1]
   let code = p.waitForExit()
   if code != 0:
     let msg = output.strip
+    if "out of memory" in msg or "Cannot allocate memory" in msg:
+      fail("unpacking needed more memory than its limit (the archive's size plus 4 GiB): " &
+           "a file in it is too large, or it is a zip bomb")
     fail(if msg.len > 0: msg.splitLines[^1]
          else: "unpacking crashed (exit code " & $code & "); the archive may be damaged")
   for line in output.splitLines:
     if line.startsWith("OK "): return line[3 .. ^1]
   fail("unpacking gave no result")
+
+proc selfExe*(): string =
+  ## This program, for starting the unpacking child. On Linux /proc/self/exe
+  ## keeps working even if the file was replaced or deleted during the run.
+  when defined(linux):
+    if fileExists("/proc/self/exe"): return "/proc/self/exe"
+  getAppFilename()
 
 proc isolatedUnpacker*(exe: string): Unpacker =
   ## Unpacks by running `exe __unpack ...` as a child process.
@@ -131,27 +146,33 @@ proc isolatedUnpacker*(exe: string): Unpacker =
 when defined(posix):
   let rlimitAs {.importc: "RLIMIT_AS", header: "<sys/resource.h>", nodecl.}: cint
 
-proc memoryLimit*(): int64 =
-  ## The child's address-space cap. TOOLKIT_UPDATER_UNPACK_MEMORY (bytes) can
-  ## override it, e.g. for tests.
+proc memoryLimit*(zipPath: string): int64 =
+  ## The child's address-space cap: the archive's size (it is mapped into
+  ## memory) plus 4 GiB. TOOLKIT_UPDATER_UNPACK_MEMORY (bytes) overrides it.
   try:
     let v = parseBiggestInt(getEnv("TOOLKIT_UPDATER_UNPACK_MEMORY", "0"))
     if v > 0: return v
   except ValueError: discard
-  helperMemoryLimit
+  let size = try: getFileSize(zipPath) except OSError: 0'i64
+  size + helperMemoryLimit
 
-proc limitMemory(): bool =
-  ## Caps this process's memory so a zip bomb kills only the child.
+proc limitMemory(zipPath: string): bool =
+  ## Caps this process's memory so a zip bomb kills only the child. Never
+  ## raises an existing, lower hard limit.
   when defined(posix):
-    let cap = memoryLimit()
-    var lim = RLimit(rlim_cur: cap.int, rlim_max: cap.int)
+    var lim: RLimit
+    if getrlimit(rlimitAs, lim) != 0: return false
+    var cap = memoryLimit(zipPath)
+    let hard = lim.rlim_max.int64
+    if hard > 0 and hard < cap: cap = hard # rlim_max of -1 means unlimited
+    lim.rlim_cur = cap.int
     setrlimit(rlimitAs, lim) == 0
   else:
     true
 
 proc helperMain*(args: seq[string]): int =
   ## Entry point of the child process. Prints "OK <result>" on success.
-  if not limitMemory():
+  if args.len < 3 or not limitMemory(args[1]):
     stderr.writeLine "could not limit the unpacking process's memory"
     return 1
   try:

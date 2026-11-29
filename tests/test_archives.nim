@@ -232,51 +232,108 @@ suite "review fixes (PR 3)":
   teardown:
     removeDir(root)
 
-  test "upgrades keep files added since install; shipped files take the new version":
-    let z1 = zipOf({"app.exe": "v1", "lang/en.txt": "en1"})
+  test "upgrades never delete your files: added or edited ones in the way are kept aside":
+    let z1 = zipOf({"app.exe": "v1", "lang/en.txt": "en1", "settings.ini": "defaults"})
     net.files["https://e.com/a1.zip"] = z1
     discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
                       net.http, 1, Options())
-    writeFile(root / "Tools/App/settings.ini", "mine")      # the app saved settings
+    writeFile(root / "Tools/App/user.ini", "mine")          # the app saved settings
     createDir(root / "Tools/App/plugins")
     writeFile(root / "Tools/App/plugins/p.dll", "plugin")
-    writeFile(root / "Tools/App/app.exe", "patched")        # a shipped file changed
+    createDir(root / "Tools/App/empty")                     # an empty folder of yours
+    writeFile(root / "Tools/App/app.exe", "patched")        # a shipped file you edited
+    writeFile(root / "Tools/App/settings.ini", "tuned")     # edited, and v2 drops it
     writeFile(root / "Tools/App/readme.txt", "my notes")    # added, but v2 ships one
     let m1 = manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1))
-    check verifyInstalled(root, m1)[0].ok == false          # app.exe changed
+    check verifyInstalled(root, m1)[0].ok == false
     let z2 = zipOf({"app.exe": "v2", "readme.txt": "upstream"})
     net.files["https://e.com/a2.zip"] = z2
     let m2 = manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2, version = "2"))
     let res = runUpdate(root, m2, net.http, 2, Options())
     check res[0].action == aUpdated
-    check "kept 2 file(s)" in res[0].message
-    check "replaced readme.txt" in res[0].message
-    check readFile(root / "Tools/App/settings.ini") == "mine"
-    check readFile(root / "Tools/App/plugins/p.dll") == "plugin"
+    check "app.exe.before-update" in res[0].message
+    check "readme.txt.before-update" in res[0].message
+    check "settings.ini" in res[0].message
     check readFile(root / "Tools/App/app.exe") == "v2"
+    check readFile(root / "Tools/App/app.exe.before-update") == "patched"
     check readFile(root / "Tools/App/readme.txt") == "upstream"
-    check not fileExists(root / "Tools/App/lang/en.txt")     # dropped upstream
-    check verifyInstalled(root, m2)[0].ok                    # added files don't count
+    check readFile(root / "Tools/App/readme.txt.before-update") == "my notes"
+    check readFile(root / "Tools/App/settings.ini") == "tuned"
+    check readFile(root / "Tools/App/user.ini") == "mine"
+    check readFile(root / "Tools/App/plugins/p.dll") == "plugin"
+    check dirExists(root / "Tools/App/empty")
+    check not fileExists(root / "Tools/App/lang/en.txt")     # unchanged and dropped upstream
+    check not dirExists(root / "Tools/App/lang")
+    check verifyInstalled(root, m2)[0].ok
 
-  test "an interrupted swap is recovered, even when the next upgrade fails":
+  test "file/folder name clashes move your thing aside":
     let z1 = zipOf({"app.exe": "v1"})
     net.files["https://e.com/a1.zip"] = z1
-    let m1 = manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1))
-    discard runUpdate(root, m1, net.http, 1, Options())
-    # Simulate unplugging between "move old aside" and "move new in".
-    var previous = ""
-    for kind, f in walkDir(cacheDir(root)): discard
-    let base = cacheDir(root) / ("App-" & sha256Of("App")[0 ..< 8])
-    previous = base & ".old"
-    createDir(cacheDir(root))
-    moveDir(root / "Tools/App", previous)
-    let bad = "not a zip"
-    net.files["https://e.com/a2.zip"] = bad
-    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", bad,
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    writeFile(root / "Tools/App/plugins", "a file of yours")
+    createDir(root / "Tools/App/notes")
+    writeFile(root / "Tools/App/notes/n.txt", "n")
+    let z2 = zipOf({"app.exe": "v2", "plugins/a.dll": "a", "notes": "now a file"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aUpdated
+    check readFile(root / "Tools/App/plugins.before-update") == "a file of yours"
+    check readFile(root / "Tools/App/plugins/a.dll") == "a"
+    check readFile(root / "Tools/App/notes.before-update/n.txt") == "n"
+    check readFile(root / "Tools/App/notes") == "now a file"
+
+  test "an interrupted upgrade is finished by the next run":
+    let z1 = zipOf({"app.exe": "v1", "old.dll": "o"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    let z2 = zipOf({"app.exe": "v2", "new.dll": "n"})
+    # As if the previous run had placed some new files and then stopped.
+    writeFile(root / "Tools/App/app.exe", "v2")
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aUpdated
+    check "before-update" notin res[0].message
+    check readFile(root / "Tools/App/new.dll") == "n"
+    check not fileExists(root / "Tools/App/old.dll")
+
+  test "an item folder behind a symbolic link is refused and its target untouched":
+    let z1 = zipOf({"app.exe": "v1"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    let outside = root / "external-apps"
+    moveDir(root / "Tools/App", outside)
+    writeFile(outside / "work.txt", "precious")
+    createSymlink(outside, root / "Tools/App")
+    let z2 = zipOf({"app.exe": "v2"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
                                               version = "2")), net.http, 2, Options())
     check res[0].action == aFailed
-    check readFile(root / "Tools/App/app.exe") == "v1"
-    check not dirExists(previous)
+    check "symbolic link" in res[0].message
+    check readFile(outside / "work.txt") == "precious"
+    check readFile(outside / "app.exe") == "v1"
+
+  test "odd names of your files are never used as paths":
+    let z1 = zipOf({"app.exe": "v1"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    createDir(root / "x")
+    writeFile(root / "x/y", "outside")
+    writeFile(root / "Tools/App/..\\..\\x\\y", "odd") # a file literally named ..\..\x\y
+    let z2 = zipOf({"app.exe": "v2"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aUpdated
+    check readFile(root / "Tools/App/..\\..\\x\\y") == "odd"
+    check readFile(root / "x/y") == "outside"
+    check not fileExists(root / dataDirName / "x/y")
 
   test "changing extract reinstalls without a new version":
     let z = zipOf({"tool.exe": "exe", "tool.txt": "txt"})
@@ -341,4 +398,5 @@ suite "review fixes (PR 3)":
     let res = runUpdate(root, manifestOf(item("Bomb", "https://e.com/bomb.zip", "Tools/Bomb", bomb)),
                         net.http, 1, Options(), isolatedUnpacker(exe))
     check res[0].action == aFailed
+    check "more memory than its limit" in res[0].message
     check not dirExists(root / "Tools/Bomb")
