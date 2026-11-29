@@ -116,3 +116,26 @@ suite "downloads":
     let b = curlArgs("http://a.example/x", "out")
     check b[b.find("--proto-redir") + 1] == "=http,https"
     check a[^1] == "https://a.example/x" and a[^2] == "--" # a URL can't be read as an option
+
+  test "curl's own error line is reported, not its help text":
+    check curlError("curl: (60) SSL certificate problem: self-signed certificate\n" &
+      "More details here: https://curl.se/docs/sslcerts.html\n\n" &
+      "curl failed to verify the legitimacy of the server...\n" &
+      "how to fix it, please visit the webpage mentioned above.") ==
+      "curl: (60) SSL certificate problem: self-signed certificate"
+    check curlError("\n  something odd\n") == "something odd"
+
+  test "downloads have overall time and size limits":
+    let a = curlArgs("https://a.example/x", "out")
+    check "--max-time" in a
+    check "--max-filesize" in a
+
+  test "a missing curl is a clear error":
+    let saved = getEnv("PATH")
+    putEnv("PATH", "/nonexistent")
+    defer: putEnv("PATH", saved)
+    try:
+      newHttp().download(base & "/a", dest)
+      check false
+    except HttpRequestError as e:
+      check "need curl" in e.msg

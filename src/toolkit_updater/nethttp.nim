@@ -27,29 +27,64 @@ proc curlArgs*(url, dest: string): seq[string] =
     "--user-agent", userAgent,
     "--connect-timeout", "60",
     "--speed-limit", "1", "--speed-time", "120", # stalled for 2 minutes
+    "--max-time", "21600",       # 6 hours at most
+    "--max-filesize", $(32'i64 * 1024 * 1024 * 1024), # nothing on a toolkit is bigger
     "--output", dest,
-    "--write-out", "%{http_code}",
+    "--write-out", "\n%{http_code}",
     "--", url]
+
+proc curlExe*(): string =
+  ## The curl to run. On Windows, Nim's findExe also looks in the current
+  ## folder, so a stray curl.exe there would be used; use Windows' own copy
+  ## or one on PATH only.
+  when defined(windows):
+    let system = getEnv("SystemRoot", "C:\\Windows") / "System32" / "curl.exe"
+    if fileExists(system): return system
+    for dir in getEnv("PATH").split(PathSep):
+      if dir.len > 0 and fileExists(dir / "curl.exe"): return dir / "curl.exe"
+    ""
+  else:
+    findExe("curl")
+
+proc curlError*(output: string): string =
+  ## curl's own error line ("curl: (60) SSL certificate problem: ...") from
+  ## its combined output, or the first non-empty line.
+  for line in output.splitLines:
+    if line.strip.startsWith("curl:"): return line.strip
+  for line in output.splitLines:
+    if line.strip.len > 0: return line.strip
+  ""
 
 proc downloadTo*(url, dest: string) =
   ## Downloads `url` to `dest` with the system's curl, which follows
   ## redirects correctly and streams to disk. (Nim's httpclient can't: it
   ## misreads SourceForge's same-host redirect chain, and its async client
   ## can read a whole body into memory.) Only a final 200 counts.
-  let curl = findExe("curl")
+  let curl = curlExe()
   if curl.len == 0:
     raise newException(HttpRequestError, "downloads need curl, which isn't installed")
-  let p = startProcess(curl, args = curlArgs(url, dest), options = {})
-  defer: p.close()
-  let output = p.outputStream.readAll.strip  # the final status code
-  let errors = p.errorStream.readAll.strip
-  let code = p.waitForExit()
-  if code != 0 or output != "200":
+  # One combined stream: curl's error line, then the status code last.
+  let p = startProcess(curl, args = curlArgs(url, dest), options = {poStdErrToStdOut})
+  var output = ""
+  var code = -1
+  try:
+    output = p.outputStream.readAll
+    code = p.waitForExit()
+  except CatchableError:
+    p.kill() # don't leave curl writing in the background
+    discard p.waitForExit()
+    raise
+  finally:
+    p.close()
+  let lines = output.strip.splitLines
+  let status = if lines.len > 0: lines[^1].strip else: ""
+  if code != 0 or status != "200":
     if fileExists(dest): removeFile(dest)
     let host = parseUri(url).hostname
+    let message = curlError(if lines.len > 1: lines[0 ..< ^1].join("\n") else: "")
     let why =
-      if errors.len > 0: errors.splitLines[^1]
-      elif output.len > 0: "server answered " & output
+      if message.len > 0: message
+      elif status.len > 0 and status != "000": "server answered " & status
       else: "curl exit code " & $code
     raise newException(HttpRequestError, "download from " & host & " failed: " & why)
 
