@@ -93,7 +93,7 @@ The release tag is the version.
 | field | meaning |
 |---|---|
 | `url` | direct download link; must be `https://`, or `http://` with `sha256` set |
-| `version` | the version you pinned; change it (and the URL) to upgrade. Leave it out for a link that always serves the latest file (e.g. Sysinternals): every `update` then downloads it and installs it when its bytes changed, and `check` can't tell whether it changed |
+| `version` | the version you pinned; change it (and the URL) to upgrade. Leave it out for a link that always serves the latest file (e.g. Sysinternals): every `update` then downloads it and installs it when its bytes changed, and `check` reports "can't tell without downloading" |
 | `checksum_url` | optional `https://` checksum file listing the download's file name |
 
 ### Common fields
@@ -107,25 +107,37 @@ The release tag is the version.
 | `extract` | unpack a `.zip` download (needs `dir`): `"all"` unpacks everything into `dir`, or a file name pattern like `"*.iso"` takes just that one file out |
 
 Checksum files may use the `sha256sum` layout (`HASH  name`), the BSD one
-(`SHA256 (name) = HASH`) or OpenSSL's (`SHA256(name)= HASH`). A name listed
+(`SHA256 (name) = HASH`) or OpenSSL's (`SHA256(name)= HASH`, or
+`SHA2-256(name)= HASH` from OpenSSL 3). A name listed
 under a folder (`w64/putty.exe`) is found by its file name when that's
 unambiguous; otherwise set `checksum_name`.
 
 ### Unpacking archives
 
 The zip is verified first, then unpacked into a staging folder, then swapped
-in for the previous version in one step, so a bad archive leaves the installed
-version alone. With `"extract": "all"`, if every file in the zip sits in one
-top-level folder (`app-1.2/...`), that folder is dropped. The item owns its
-whole `dir`: nothing else may install into it, the tool refuses to unpack into
-a folder that already holds files it didn't install, and every upgrade
-replaces the folder's contents, so don't keep your own files there. Entries
-that would land outside the folder are refused before anything is written,
-and an archive that unpacks to more than 16 GiB is refused. `verify` hashes
-the whole folder.
+in for the previous version, so a bad archive leaves the installed version
+alone. The swap is two renames; if the drive is pulled between them, the next
+run puts the previous version back first.
 
-Without a checksum from GitHub, a checksum file, or `sha256`, an item is
-refused unless `allow_unverified` is `true`.
+Unpacking runs in a separate copy of the updater whose memory is capped
+(4 GiB of address space, which allows single files up to roughly 3 GB). A
+damaged archive or a zip bomb then only fails its own item. Entries that
+would land outside the folder are refused before anything is written, and an
+archive that unpacks to more than 16 GiB in total is refused.
+
+With `"extract": "all"`, if every file in the zip sits in one top-level
+folder (`app-1.2/...`), that folder is dropped. The item owns its whole
+`dir`: nothing else may install into it, and the tool refuses to unpack into
+a folder that already holds files it didn't install (other than the item's
+own previous download). On upgrade, files that weren't part of the previous
+version (settings or plugins the app or you added) are carried over into the
+new one; files the previous version shipped are replaced, and if the new
+version ships a file with the same name as one you added, the new one wins
+and the update says so. `verify` checks every file the install shipped and
+ignores files added later.
+
+Changing an item's `extract` (or anything else about what it downloads)
+reinstalls it on the next run, even without a new version.
 
 ## Not done yet
 

@@ -1,6 +1,6 @@
 ## Archive unpacking, extra checksum-file layouts, and items tracked by content.
 
-import std/[unittest, os, tables, strutils, sequtils]
+import std/[unittest, os, osproc, tables, strutils, sequtils]
 import zippy/ziparchives
 import toolkit_updater/[manifest, engine, adapters, state, util, archive]
 
@@ -212,7 +212,7 @@ suite "content-tracked items":
     check res[0].action == aUpdated
     check res[0].toVersion == sha256Of(z1)[0 ..< 12]
     check runUpdate(root, m, net.http, 2, Options())[0].action == aUpToDate
-    check runUpdate(root, m, net.http, 2, Options(dryRun: true))[0].action == aUpToDate
+    check runUpdate(root, m, net.http, 2, Options(dryRun: true))[0].action == aUnknown
     let z2 = zipOf({"procexp.exe": "2"})
     net.files["https://e.com/SysinternalsSuite.zip"] = z2
     res = runUpdate(root, m, net.http, 3, Options())
@@ -222,3 +222,123 @@ suite "content-tracked items":
   test "a pinned sha256 needs a version":
     check "needs a \"version\"" in manifestError("{\"items\":[{\"name\":\"x\",\"type\":\"url\"," &
       "\"url\":\"https://e.com/a\",\"path\":\"a\",\"sha256\":\"" & sha256Of("a") & "\"}]}")
+
+suite "review fixes (PR 3)":
+  setup:
+    let root = getTempDir() / "toolkit-updater-pr3-" & $getCurrentProcessId()
+    removeDir(root)
+    createDir(root / dataDirName)
+    let net = FakeNet()
+  teardown:
+    removeDir(root)
+
+  test "upgrades keep files added since install; shipped files take the new version":
+    let z1 = zipOf({"app.exe": "v1", "lang/en.txt": "en1"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    writeFile(root / "Tools/App/settings.ini", "mine")      # the app saved settings
+    createDir(root / "Tools/App/plugins")
+    writeFile(root / "Tools/App/plugins/p.dll", "plugin")
+    writeFile(root / "Tools/App/app.exe", "patched")        # a shipped file changed
+    writeFile(root / "Tools/App/readme.txt", "my notes")    # added, but v2 ships one
+    let m1 = manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1))
+    check verifyInstalled(root, m1)[0].ok == false          # app.exe changed
+    let z2 = zipOf({"app.exe": "v2", "readme.txt": "upstream"})
+    net.files["https://e.com/a2.zip"] = z2
+    let m2 = manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2, version = "2"))
+    let res = runUpdate(root, m2, net.http, 2, Options())
+    check res[0].action == aUpdated
+    check "kept 2 file(s)" in res[0].message
+    check "replaced readme.txt" in res[0].message
+    check readFile(root / "Tools/App/settings.ini") == "mine"
+    check readFile(root / "Tools/App/plugins/p.dll") == "plugin"
+    check readFile(root / "Tools/App/app.exe") == "v2"
+    check readFile(root / "Tools/App/readme.txt") == "upstream"
+    check not fileExists(root / "Tools/App/lang/en.txt")     # dropped upstream
+    check verifyInstalled(root, m2)[0].ok                    # added files don't count
+
+  test "an interrupted swap is recovered, even when the next upgrade fails":
+    let z1 = zipOf({"app.exe": "v1"})
+    net.files["https://e.com/a1.zip"] = z1
+    let m1 = manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1))
+    discard runUpdate(root, m1, net.http, 1, Options())
+    # Simulate unplugging between "move old aside" and "move new in".
+    var previous = ""
+    for kind, f in walkDir(cacheDir(root)): discard
+    let base = cacheDir(root) / ("App-" & sha256Of("App")[0 ..< 8])
+    previous = base & ".old"
+    createDir(cacheDir(root))
+    moveDir(root / "Tools/App", previous)
+    let bad = "not a zip"
+    net.files["https://e.com/a2.zip"] = bad
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", bad,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aFailed
+    check readFile(root / "Tools/App/app.exe") == "v1"
+    check not dirExists(previous)
+
+  test "changing extract reinstalls without a new version":
+    let z = zipOf({"tool.exe": "exe", "tool.txt": "txt"})
+    net.files["https://e.com/t.zip"] = z
+    discard runUpdate(root, manifestOf(item("T", "https://e.com/t.zip", "Tools/T", z, extract = "*.exe")),
+                      net.http, 1, Options())
+    let res = runUpdate(root, manifestOf(item("T", "https://e.com/t.zip", "Tools/T", z, extract = "*.txt")),
+                        net.http, 2, Options())
+    check res[0].action == aUpdated
+    check readFile(root / "Tools/T/tool.txt") == "txt"
+    check not fileExists(root / "Tools/T/tool.exe")
+
+  test "a plain download can become an unpacked folder in the same place":
+    let z = zipOf({"app.exe": "v1"})
+    net.files["https://e.com/app.zip"] = z
+    let plain = "{\"name\":\"App\",\"type\":\"url\",\"url\":\"https://e.com/app.zip\"," &
+      "\"version\":\"1\",\"dir\":\"Tools/App\",\"sha256\":\"" & sha256Of(z) & "\"}"
+    check runUpdate(root, manifestOf(plain), net.http, 1, Options())[0].action == aUpdated
+    check fileExists(root / "Tools/App/app.zip")
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/app.zip", "Tools/App", z)),
+                        net.http, 2, Options())
+    check res[0].action == aUpdated
+    check readFile(root / "Tools/App/app.exe") == "v1"
+    check not fileExists(root / "Tools/App/app.zip")
+
+  test "OpenSSL 3 checksum lines":
+    let h = "e".repeat(64)
+    check findInSums("SHA2-256(x.zip)= " & h & "\n", "x.zip") == h
+
+  test "a zip that crashes the zip library only fails its own item":
+    # Build the real binary: the isolated unpacker runs it as a child.
+    let exe = root / "toolkit-updater-test-bin"
+    let src = currentSourcePath().parentDir.parentDir / "src" / "toolkit_updater.nim"
+    let (output, code) = execCmdEx("nim c --hints:off -d:ssl -o:" & quoteShell(exe) & " " & quoteShell(src))
+    check code == 0
+    if code != 0: echo output
+    # A central-directory entry with an empty name makes zippy raise a Defect.
+    var crash = zipOf({"A": "a"})
+    let cd = crash.find("PK\x01\x02")
+    crash[cd + 28] = '\0'
+    crash[cd + 29] = '\0'
+    let good = zipOf({"ok.exe": "ok"})
+    net.files["https://e.com/crash.zip"] = crash
+    net.files["https://e.com/good.zip"] = good
+    let m = manifestOf(item("Crash", "https://e.com/crash.zip", "Tools/Crash", crash),
+                       item("Good", "https://e.com/good.zip", "Tools/Good", good))
+    let res = runUpdate(root, m, net.http, 1, Options(), isolatedUnpacker(exe))
+    check res[0].action == aFailed
+    check res[1].action == aUpdated
+    check readFile(root / "Tools/Good/ok.exe") == "ok"
+    check not dirExists(root / "Tools/Crash")
+
+  test "a zip bomb only kills the isolated unpacker":
+    let exe = root / "toolkit-updater-test-bin"
+    let src = currentSourcePath().parentDir.parentDir / "src" / "toolkit_updater.nim"
+    check execCmdEx("nim c --hints:off -d:ssl -o:" & quoteShell(exe) & " " & quoteShell(src)).exitCode == 0
+    let bomb = zipOf({"big.bin": newString(300 * 1024 * 1024)}) # 300 MiB of zeros
+    check bomb.len < 2 * 1024 * 1024
+    net.files["https://e.com/bomb.zip"] = bomb
+    putEnv("TOOLKIT_UPDATER_UNPACK_MEMORY", $(128 * 1024 * 1024))
+    defer: delEnv("TOOLKIT_UPDATER_UNPACK_MEMORY")
+    let res = runUpdate(root, manifestOf(item("Bomb", "https://e.com/bomb.zip", "Tools/Bomb", bomb)),
+                        net.http, 1, Options(), isolatedUnpacker(exe))
+    check res[0].action == aFailed
+    check not dirExists(root / "Tools/Bomb")

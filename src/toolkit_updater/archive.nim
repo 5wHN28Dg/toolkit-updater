@@ -1,10 +1,16 @@
 ## Unpacking verified zip downloads. Every entry path is checked before
 ## anything is written, so an archive can't place files outside the folder
 ## it is unpacked into.
+##
+## The zip library (zippy) can crash outright on a malformed archive and
+## unpacks each file in memory, so the updater never calls it in its own
+## process: `isolatedUnpacker` runs a copy of the updater (`__unpack`) as a
+## child with a memory cap, and a crash or zip bomb only fails that item.
 
-import std/[algorithm, os, sets, strutils]
+import std/[algorithm, os, osproc, sets, strutils, streams]
 import zippy/ziparchives
 import manifest, util
+when defined(posix): import std/posix
 
 type ArchiveError* = object of CatchableError
 
@@ -74,10 +80,89 @@ proc extractOneTo*(zipPath, pattern, destDir: string): string =
   writeFile(dest, reader.extractFile(matches[0]))
   syncFile(dest)
 
-proc treeHash*(dir: string): string =
-  ## One SHA-256 for a whole folder: every file's relative path and hash.
-  var lines: seq[string]
+proc fileHashes*(dir: string): seq[(string, string)] =
+  ## Every file under `dir` as (relative path with '/', SHA-256), sorted.
   for f in walkDirRec(dir, relative = true):
-    lines.add f.replace('\\', '/') & "\0" & sha256File(dir / f)
+    result.add (f.replace('\\', '/'), sha256File(dir / f))
+  result.sort()
+
+proc treeHash*(files: openArray[(string, string)]): string =
+  ## One SHA-256 for a set of files: every file's relative path and hash.
+  var lines: seq[string]
+  for (rel, h) in files: lines.add rel & "\0" & h
   lines.sort()
   sha256Of(lines.join("\n"))
+
+type
+  Unpacker* = object
+    all*: proc (zipPath, destDir: string) {.closure.}
+    one*: proc (zipPath, pattern, destDir: string): string {.closure.}
+
+const
+  helperCommand* = "__unpack"
+  helperMemoryLimit* = 4'i64 * 1024 * 1024 * 1024 ## address-space cap for the child
+
+proc inProcessUnpacker*(): Unpacker =
+  ## Unpacks in this process. Only for tests and the child itself.
+  result.all = proc (zipPath, destDir: string) = extractAllTo(zipPath, destDir)
+  result.one = proc (zipPath, pattern, destDir: string): string =
+    extractOneTo(zipPath, pattern, destDir)
+
+proc runChild(exe: string, args: seq[string]): string =
+  let p = startProcess(exe, args = args, options = {poStdErrToStdOut})
+  defer: p.close()
+  let output = p.outputStream.readAll()
+  let code = p.waitForExit()
+  if code != 0:
+    let msg = output.strip
+    fail(if msg.len > 0: msg.splitLines[^1]
+         else: "unpacking crashed (exit code " & $code & "); the archive may be damaged")
+  for line in output.splitLines:
+    if line.startsWith("OK "): return line[3 .. ^1]
+  fail("unpacking gave no result")
+
+proc isolatedUnpacker*(exe: string): Unpacker =
+  ## Unpacks by running `exe __unpack ...` as a child process.
+  result.all = proc (zipPath, destDir: string) =
+    discard runChild(exe, @[helperCommand, "all", zipPath, destDir])
+  result.one = proc (zipPath, pattern, destDir: string): string =
+    runChild(exe, @[helperCommand, "one", zipPath, destDir, pattern])
+
+when defined(posix):
+  let rlimitAs {.importc: "RLIMIT_AS", header: "<sys/resource.h>", nodecl.}: cint
+
+proc memoryLimit*(): int64 =
+  ## The child's address-space cap. TOOLKIT_UPDATER_UNPACK_MEMORY (bytes) can
+  ## override it, e.g. for tests.
+  try:
+    let v = parseBiggestInt(getEnv("TOOLKIT_UPDATER_UNPACK_MEMORY", "0"))
+    if v > 0: return v
+  except ValueError: discard
+  helperMemoryLimit
+
+proc limitMemory(): bool =
+  ## Caps this process's memory so a zip bomb kills only the child.
+  when defined(posix):
+    let cap = memoryLimit()
+    var lim = RLimit(rlim_cur: cap.int, rlim_max: cap.int)
+    setrlimit(rlimitAs, lim) == 0
+  else:
+    true
+
+proc helperMain*(args: seq[string]): int =
+  ## Entry point of the child process. Prints "OK <result>" on success.
+  if not limitMemory():
+    stderr.writeLine "could not limit the unpacking process's memory"
+    return 1
+  try:
+    if args.len == 3 and args[0] == "all":
+      extractAllTo(args[1], args[2])
+      stdout.writeLine "OK done"
+      return 0
+    if args.len == 4 and args[0] == "one":
+      stdout.writeLine "OK " & extractOneTo(args[1], args[3], args[2])
+      return 0
+    stderr.writeLine "bad unpack arguments"
+  except CatchableError as e:
+    stderr.writeLine e.msg
+  1

@@ -68,8 +68,8 @@ proc isSha256Hex(h: string): bool = h.len == 64 and h.allCharsInSet(HexDigits)
 proc parseSumsLine(line: string): (string, string) =
   ## (name, hash) from one checksum-file line, or ("", "").
   ## Formats: "HASH  name", "HASH *name", "SHA256 (name) = HASH",
-  ## "SHA256(name)= HASH" (OpenSSL).
-  for prefix in ["SHA256 (", "SHA256("]:
+  ## "SHA256(name)= HASH" and "SHA2-256(name)= HASH" (OpenSSL 1 and 3).
+  for prefix in ["SHA256 (", "SHA256(", "SHA2-256 (", "SHA2-256("]:
     if line.startsWith(prefix):
       let close = line.rfind(')')
       let eq = line.find('=', max(close, 0))

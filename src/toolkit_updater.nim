@@ -2,7 +2,7 @@
 ## from a manifest stored on the drive itself.
 
 import std/[os, parseopt, sequtils, strutils, times]
-import toolkit_updater/[manifest, state, engine, nethttp]
+import toolkit_updater/[manifest, state, engine, nethttp, archive]
 
 const usage = """
 Usage: toolkit-updater <command> [options]
@@ -79,7 +79,8 @@ proc runCommand(command, root, only: string, force: bool): int =
   let opts = Options(force: force or command == "check",
                      dryRun: command == "check", only: only)
   var failed = 0
-  for o in runUpdate(root, m, newHttp(), getTime().toUnix, opts):
+  let unpacker = isolatedUnpacker(getAppFilename())
+  for o in runUpdate(root, m, newHttp(), getTime().toUnix, opts, unpacker):
     var line = alignLeft(o.name, 28) & " " & $o.action
     if o.action in {aUpdated, aWouldUpdate}:
       line.add ": " & (if o.fromVersion.len > 0: o.fromVersion else: "(none)") &
@@ -92,4 +93,7 @@ proc runCommand(command, root, only: string, force: bool): int =
   if failed > 0: 1 else: 0
 
 when isMainModule:
-  quit run(commandLineParams())
+  let params = commandLineParams()
+  if params.len > 0 and params[0] == helperCommand:
+    quit helperMain(params[1 .. ^1]) # the isolated unpacking child
+  quit run(params)

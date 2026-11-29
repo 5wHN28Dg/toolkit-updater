@@ -2,12 +2,13 @@
 ## differs from what is installed, download into the cache, verify, and move it
 ## into place. A file is only ever replaced by a fully downloaded, verified one.
 
-import std/[os, strutils, tables]
+import std/[os, sequtils, sets, strutils, tables]
 import manifest, state, adapters, util, archive
 
 type
   Action* = enum
     aUpToDate = "up to date"
+    aUnknown = "can't tell without downloading"
     aSkipped = "checked recently"
     aWouldUpdate = "update available"
     aUpdated = "updated"
@@ -96,9 +97,6 @@ proc checkOwner(root: string, st: State, m: Manifest, item: Item, rel: string) =
       "\" (to move a file between items, give the other item a new path first " &
       "and run update, then this one)")
 
-proc installedHash(path: string): string =
-  if dirExists(path): treeHash(path) else: sha256File(path)
-
 proc placeFile(root: string, m: Manifest, item: Item, st: var State, src, rel,
                version, sourceHash: string, now: int64, notes: var seq[string]) =
   ## Moves a verified file from the cache to `rel`, records it, then removes
@@ -127,27 +125,65 @@ proc placeFile(root: string, m: Manifest, item: Item, st: var State, src, rel,
     except OSError as e:
       notes.add "could not remove previous version " & old.file & ": " & e.msg
 
+proc swapPaths(root: string, item: Item): (string, string, string) =
+  ## The item's folder, its staging folder, and where the previous version
+  ## waits during the swap.
+  let base = cacheDir(root) / cacheBase(item.name)
+  (root / normRel(item.dir), base & ".new", base & ".old")
+
+proc recoverSwap(root: string, item: Item, st: State) =
+  ## If an earlier run stopped between moving the old folder aside and moving
+  ## the new one in, put the old folder back.
+  if item.extract != "all": return
+  let (dest, _, previous) = swapPaths(root, item)
+  if samePath(st.getOrDefault(item.name).file, item.dir) and not existsAt(dest) and
+      dirExists(previous):
+    createDir(dest.parentDir)
+    moveDir(previous, dest)
+
 proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
-                 version, sourceHash: string, now: int64, notes: var seq[string]) =
-  ## Unpacks a verified archive into a staging folder, then swaps it in for
-  ## the item's folder. The folder must be new, empty, or this item's own.
+                 version, sourceHash: string, now: int64, notes: var seq[string],
+                 unpacker: Unpacker) =
+  ## Unpacks a verified archive into a staging folder, carries over files that
+  ## the previous version didn't ship (settings, plugins), then swaps it in.
+  ## The folder must be new, empty, this item's own, or hold only this item's
+  ## previous plain download.
   let rel = normRel(item.dir)
-  let dest = root / rel
+  let (dest, stage, previous) = swapPaths(root, item)
   checkOwner(root, st, m, item, rel)
   let cur = st.getOrDefault(item.name)
+  let ownFolder = samePath(cur.file, rel)
   if fileExists(dest):
     raise newException(SourceError, rel & " is a file, not a folder")
-  if dirExists(dest) and not samePath(cur.file, rel):
-    for _ in walkDir(dest):
-      raise newException(SourceError, rel & " already has files that this item didn't " &
-        "install; empty or move that folder first")
-  let base = cacheDir(root) / cacheBase(item.name)
-  let stage = base & ".new"
-  let previous = base & ".old"
+  if dirExists(dest) and not ownFolder:
+    for f in walkDirRec(dest, relative = true):
+      if not samePath(rel & "/" & f.replace('\\', '/'), cur.file):
+        raise newException(SourceError, rel & " already has files that this item didn't " &
+          "install; empty or move that folder first")
   removeDir(stage)
-  removeDir(previous)
+  if dirExists(previous):
+    if not dirExists(dest):
+      raise newException(SourceError, "an interrupted update left the previous version in " &
+        previous & "; move it back to " & rel & " by hand")
+    removeDir(previous) # stale leftover of a finished swap
   try:
-    extractAllTo(zipPath, stage)
+    unpacker.all(zipPath, stage)
+    let shipped = fileHashes(stage)
+    if ownFolder and dirExists(dest):
+      let oldShipped = toHashSet(cur.files.mapIt(pathKey(it[0])))
+      let newShipped = toHashSet(shipped.mapIt(pathKey(it[0])))
+      var kept = 0
+      for f in walkDirRec(dest, relative = true):
+        let r = f.replace('\\', '/')
+        if pathKey(r) in oldShipped: continue
+        if pathKey(r) in newShipped:
+          notes.add "the new version replaced " & r & ", which was added after the last install"
+          continue
+        createDir((stage / r).parentDir)
+        copyFile(dest / r, stage / r)
+        inc kept
+      if kept > 0:
+        notes.add "kept " & $kept & " file(s) added since the last install"
     syncDir(stage)
     createDir(dest.parentDir)
     if dirExists(dest):
@@ -160,7 +196,7 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
     else:
       moveDir(stage, dest)
     syncDir(dest.parentDir)
-    st[item.name] = ItemState(version: version, sha256: treeHash(dest),
+    st[item.name] = ItemState(version: version, sha256: treeHash(shipped), files: shipped,
                               sourceSha256: sourceHash, file: rel, spec: specOf(item),
                               lastChecked: now)
     try:
@@ -171,7 +207,7 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
     removeDir(stage)
 
 proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
-             http: Http, now: int64): Outcome =
+             http: Http, unpacker: Unpacker, now: int64): Outcome =
   let rel = targetFile(item, r)
   if rel.len > 0: checkOwner(root, st, m, item, rel)
   let base = cacheDir(root) / cacheBase(item.name)
@@ -201,9 +237,11 @@ proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
     of "":
       placeFile(root, m, item, st, part, rel, version, got, now, notes)
     of "all":
-      placeFolder(root, m, item, st, part, version, got, now, notes)
+      placeFolder(root, m, item, st, part, version, got, now, notes, unpacker)
     else:
-      let name = extractOneTo(part, item.extract, single)
+      let name = unpacker.one(part, item.extract, single)
+      if not isSafeFileName(name) or not fileExists(single / name):
+        raise newException(SourceError, "unpacking returned an unexpected file name")
       placeFile(root, m, item, st, single / name, normRel(item.dir & "/" & name),
                 version, got, now, notes)
     result = Outcome(name: item.name, action: aUpdated, fromVersion: cur.version,
@@ -213,7 +251,8 @@ proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
     removeDir(single)
 
 proc processItem(root: string, m: Manifest, item: Item, st: var State, http: Http,
-                 now: int64, opts: Options): Outcome =
+                 unpacker: Unpacker, now: int64, opts: Options): Outcome =
+  if not opts.dryRun: recoverSwap(root, item, st)
   let cur = st.getOrDefault(item.name)
   let installed = cur.file.len > 0 and existsAt(root / cur.file)
   # A last check in the future (wrong clock) or before 1970 counts as stale.
@@ -227,11 +266,10 @@ proc processItem(root: string, m: Manifest, item: Item, st: var State, http: Htt
   let r = resolve(item, http)
   if isContentTracked(item):
     if not opts.dryRun:
-      return install(root, m, item, r, st, http, now)
+      return install(root, m, item, r, st, http, unpacker, now)
     if installed and cur.spec == specOf(item):
-      return Outcome(name: item.name, action: aUpToDate, fromVersion: cur.version,
-                     toVersion: cur.version,
-                     message: "no version to compare; only update can tell if it changed")
+      return Outcome(name: item.name, action: aUnknown, fromVersion: cur.version,
+                     message: "it has no version; update downloads it and compares")
     return Outcome(name: item.name, action: aWouldUpdate, fromVersion: cur.version,
                    toVersion: "(latest)")
 
@@ -241,7 +279,9 @@ proc processItem(root: string, m: Manifest, item: Item, st: var State, http: Htt
     else: samePath(parentDir(normRel(cur.file)), item.dir)
   let installedFrom = if cur.sourceSha256.len > 0: cur.sourceSha256 else: cur.sha256
   let sameBytes = r.sha256.len == 0 or r.sha256 == installedFrom
-  if installed and sameTarget and sameBytes and cur.version == r.version:
+  # A changed manifest entry (e.g. a different `extract`) reinstalls.
+  let sameSpec = cur.spec.len == 0 or cur.spec == specOf(item)
+  if installed and sameTarget and sameBytes and sameSpec and cur.version == r.version:
     if not opts.dryRun:
       st[item.name].lastChecked = now
       st[item.name].spec = specOf(item)
@@ -255,17 +295,19 @@ proc processItem(root: string, m: Manifest, item: Item, st: var State, http: Htt
       st.mgetOrPut(item.name, ItemState()).file = rel
     return Outcome(name: item.name, action: aWouldUpdate, fromVersion: cur.version,
                    toVersion: r.version)
-  install(root, m, item, r, st, http, now)
+  install(root, m, item, r, st, http, unpacker, now)
 
-proc runUpdate*(root: string, m: Manifest, http: Http, now: int64,
-                opts: Options): seq[Outcome] =
+proc runUpdate*(root: string, m: Manifest, http: Http, now: int64, opts: Options,
+                unpacker = inProcessUnpacker()): seq[Outcome] =
+  ## `unpacker` defaults to unpacking in this process, which is only safe in
+  ## tests; the command line passes `isolatedUnpacker`.
   var st = loadState(statePath(root))
   var found = opts.only.len == 0
   for item in m.items:
     if opts.only.len > 0 and item.name != opts.only: continue
     found = true
     let o =
-      try: processItem(root, m, item, st, http, now, opts)
+      try: processItem(root, m, item, st, http, unpacker, now, opts)
       except CatchableError as e:
         Outcome(name: item.name, action: aFailed,
                 fromVersion: st.getOrDefault(item.name).version, message: e.msg)
@@ -297,9 +339,27 @@ proc verifyInstalled*(root: string, m: Manifest, only = ""): seq[VerifyResult] =
       result.add VerifyResult(name: item.name, ok: false, message: "not installed")
     elif not existsAt(root / s.file):
       result.add VerifyResult(name: item.name, file: s.file, ok: false, message: "file missing")
+    elif dirExists(root / s.file):
+      # An unpacked folder: every shipped file must be intact; files added
+      # later (settings) are fine.
+      var problem = ""
+      for (rel, h) in s.files:
+        let f = root / s.file / rel
+        if not fileExists(f):
+          problem = rel & " is missing"
+          break
+        let got =
+          try: sha256File(f)
+          except CatchableError as e: "cannot read: " & e.msg
+        if got != h:
+          problem = rel & " differs from when it was installed"
+          break
+      if s.files.len == 0: problem = "no record of the installed files"
+      result.add VerifyResult(name: item.name, file: s.file, ok: problem.len == 0,
+                              message: problem)
     else:
       let got =
-        try: installedHash(root / s.file)
+        try: sha256File(root / s.file)
         except CatchableError as e:
           result.add VerifyResult(name: item.name, file: s.file, ok: false,
                                   message: "cannot read: " & e.msg)
