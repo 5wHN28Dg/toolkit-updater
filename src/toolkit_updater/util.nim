@@ -63,26 +63,41 @@ proc sha256Of*(data: string): string =
   ctx.update(data)
   toHex(ctx.digest)
 
+proc isSha256Hex(h: string): bool = h.len == 64 and h.allCharsInSet(HexDigits)
+
+proc parseSumsLine(line: string): (string, string) =
+  ## (name, hash) from one checksum-file line, or ("", "").
+  ## Formats: "HASH  name", "HASH *name", "SHA256 (name) = HASH",
+  ## "SHA256(name)= HASH" and "SHA2-256(name)= HASH" (OpenSSL 1 and 3).
+  for prefix in ["SHA256 (", "SHA256(", "SHA2-256 (", "SHA2-256("]:
+    if line.startsWith(prefix):
+      let close = line.rfind(')')
+      let eq = line.find('=', max(close, 0))
+      if close > prefix.len and eq > close:
+        let h = line[eq + 1 .. ^1].strip
+        if isSha256Hex(h): return (line[prefix.len ..< close], h.toLowerAscii)
+      return ("", "")
+  let parts = line.splitWhitespace(maxsplit = 1)
+  if parts.len != 2 or not isSha256Hex(parts[0]): return ("", "")
+  var name = parts[1].strip
+  if name.startsWith('*'): name = name[1 .. ^1]
+  if name.startsWith("./"): name = name[2 .. ^1]
+  (name, parts[0].toLowerAscii)
+
 proc findInSums*(text, fileName: string): string =
-  ## Finds the SHA-256 for `fileName` in a checksum file. Understands the
-  ## `sha256sum` format ("HASH  name" / "HASH *name") and the BSD format
-  ## ("SHA256 (name) = HASH"). Returns "" when the file is not listed.
+  ## Finds the SHA-256 for `fileName` in a checksum file. An exact name match
+  ## wins; otherwise a name under a folder ("w64/putty.exe") counts when every
+  ## such entry agrees on the hash. Returns "" when not listed or ambiguous.
+  var underFolder: seq[string]
   for raw in text.splitLines:
     let line = raw.strip
     if line.len == 0 or line.startsWith('#'): continue
-    if line.startsWith("SHA256 ("):
-      let close = line.find(") = ")
-      if close > 0 and line[8 ..< close] == fileName:
-        return line[close + 4 .. ^1].strip.toLowerAscii
-      continue
-    let parts = line.splitWhitespace(maxsplit = 1)
-    if parts.len != 2 or parts[0].len != 64 or not parts[0].allCharsInSet(HexDigits):
-      continue
-    var name = parts[1].strip
-    if name.startsWith('*'): name = name[1 .. ^1]
-    if name.startsWith("./"): name = name[2 .. ^1]
-    if name == fileName:
-      return parts[0].toLowerAscii
+    let (name, hash) = parseSumsLine(line)
+    if name.len == 0: continue
+    if name == fileName: return hash
+    if name.endsWith("/" & fileName): underFolder.add hash
+  if underFolder.len > 0 and underFolder.allIt(it == underFolder[0]):
+    return underFolder[0]
   ""
 
 proc fileNameFromUrl*(url: string): string =

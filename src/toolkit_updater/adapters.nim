@@ -67,18 +67,20 @@ proc resolveGithub(item: Item, http: Http): Resolved =
     let sumsUrl = sumsMatches[0]{"browser_download_url"}.getStr
     checkUrl(sumsUrl, "checksum")
     let sums = http.getText(sumsUrl)
-    result.sha256 = findInSums(sums, result.fileName)
+    let lookup = if item.checksumName.len > 0: item.checksumName else: result.fileName
+    result.sha256 = findInSums(sums, lookup)
     if result.sha256.len == 0:
-      fail(result.fileName & " is not listed in " & sumsMatches[0]{"name"}.getStr)
+      fail(lookup & " is not listed (or listed ambiguously) in " & sumsMatches[0]{"name"}.getStr)
 
 proc resolveUrl(item: Item, http: Http): Resolved =
   result.version = item.version
   result.url = item.url
   result.fileName = fileNameFromUrl(item.url)
   if item.checksumUrl.len > 0 and item.sha256.len == 0:
-    result.sha256 = findInSums(http.getText(item.checksumUrl), result.fileName)
+    let lookup = if item.checksumName.len > 0: item.checksumName else: result.fileName
+    result.sha256 = findInSums(http.getText(item.checksumUrl), lookup)
     if result.sha256.len == 0:
-      fail(result.fileName & " is not listed in " & item.checksumUrl)
+      fail(lookup & " is not listed (or listed ambiguously) in " & item.checksumUrl)
 
 proc resolve*(item: Item, http: Http): Resolved =
   result =

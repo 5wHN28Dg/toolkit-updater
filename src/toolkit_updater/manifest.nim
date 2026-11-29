@@ -23,6 +23,9 @@ type
     sha256*: string
     checksumUrl*: string
     # common
+    checksumName*: string  ## name to look up in a checksum file (default: the download's name)
+    extract*: string       ## "" (keep the download), "all" (unpack into `dir`), or a glob
+                           ## picking the one file to take out of the archive
     checkEveryHours*: int  ## 0 means check on every run
     allowUnverified*: bool ## install even when no checksum is available
 
@@ -51,6 +54,19 @@ proc pathKey*(p: string): string =
   unicode.toLower(normRel(p))
 
 proc samePath*(a, b: string): bool = pathKey(a) == pathKey(b)
+
+proc overlaps*(a, b: string): bool =
+  ## Same path, or one is a folder containing the other.
+  let ka = pathKey(a)
+  let kb = pathKey(b)
+  ka == kb or kb.startsWith(ka & "/") or ka.startsWith(kb & "/")
+
+proc ownedPath*(item: Item): string =
+  ## The path an item claims from the manifest alone: its fixed `path`, or the
+  ## whole folder it unpacks an archive into. "" for plain `dir` items.
+  if item.path.len > 0: item.path
+  elif item.extract == "all": item.dir
+  else: ""
 
 proc hasControlChars*(s: string): bool =
   for c in s:
@@ -116,12 +132,22 @@ proc parseItem(node: JsonNode, index: int): Item =
     result.checksumAsset = node.str("checksum_asset", ctx)
   of skUrl:
     result.url = node.str("url", ctx, required = true)
-    result.version = node.str("version", ctx, required = true)
+    # No version: the item is tracked by content (each update downloads it and
+    # installs it when the bytes changed).
+    result.version = node.str("version", ctx)
     result.checksumUrl = node.str("checksum_url", ctx)
   result.sha256 = node.str("sha256", ctx).toLowerAscii
   if result.sha256.len > 0 and
       (result.sha256.len != 64 or not result.sha256.allCharsInSet(HexDigits)):
     fail(ctx & ": \"sha256\" must be 64 hex characters")
+  result.checksumName = node.str("checksum_name", ctx)
+  result.extract = node.str("extract", ctx)
+  if result.extract.len > 0:
+    if result.dir.len == 0: fail(ctx & ": \"extract\" needs \"dir\"")
+    if result.extract != "all" and ('/' in result.extract or '\\' in result.extract):
+      fail(ctx & ": \"extract\" is \"all\" or a file name pattern without folders")
+  if result.kind == skUrl and result.version.len == 0 and result.sha256.len > 0:
+    fail(ctx & ": a pinned \"sha256\" needs a \"version\"")
   if result.kind == skUrl:
     # Over plain http anyone on the network can swap the file, so only a hash
     # written in the manifest can vouch for it.
@@ -150,18 +176,27 @@ proc parseManifest*(text: string): Manifest =
     except JsonParsingError as e: fail("manifest is not valid JSON: " & e.msg)
   if root.kind != JObject or not root.hasKey("items") or root["items"].kind != JArray:
     fail("manifest must be an object with an \"items\" list")
-  var seen, targets: HashSet[string]
+  var seen: HashSet[string]
   for i, node in root["items"].elems:
     let item = parseItem(node, i)
     if item.name in seen: fail("item name \"" & item.name & "\" is used twice")
     seen.incl item.name
-    if item.path.len > 0:
-      let key = pathKey(item.path)
-      if key in targets:
-        fail("item \"" & item.name & "\": another item already writes the same file " &
-             item.path)
-      targets.incl key
     result.items.add item
+  # Fixed paths and unpacked folders belong to one item each. A plain `dir`
+  # item may share a folder with others (its exact file is checked at run
+  # time), but may not write into another item's path or unpacked folder.
+  for i, a in result.items:
+    let owned = ownedPath(a)
+    if owned.len == 0: continue
+    for j, b in result.items:
+      if i == j: continue
+      let otherOwned = ownedPath(b)
+      let clash =
+        if otherOwned.len > 0: overlaps(owned, otherOwned)
+        else: pathKey(b.dir) == pathKey(owned) or pathKey(b.dir).startsWith(pathKey(owned) & "/")
+      if clash:
+        fail("item \"" & a.name & "\": " & owned & " is the same file as, or overlaps, the files of item \"" &
+             b.name & "\"")
 
 proc loadManifest*(path: string): Manifest =
   if not fileExists(path): fail("no manifest at " & path)
