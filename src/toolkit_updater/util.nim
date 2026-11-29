@@ -89,9 +89,19 @@ proc findInSums*(text, fileName: string): string =
   ## wins; otherwise a name under a folder ("w64/putty.exe") counts when every
   ## such entry agrees on the hash. Returns "" when not listed or ambiguous.
   var underFolder: seq[string]
+  # Files like Clonezilla's CHECKSUMS.TXT hold several algorithms under
+  # headings ("### SHA256SUMS:", "### B3SUMS:"). BLAKE3 hashes look exactly
+  # like SHA-256 ones, so under a heading only a SHA-256 section counts.
+  var section = ""
   for raw in text.splitLines:
     let line = raw.strip
-    if line.len == 0 or line.startsWith('#'): continue
+    if line.len == 0: continue
+    if line.startsWith('#'):
+      let heading = line.strip(chars = {'#', ' ', ':'}).toUpperAscii
+      if heading.len > 0 and heading.len <= 16 and heading.endsWith("SUMS"):
+        section = heading
+      continue
+    if section.len > 0 and section notin ["SHA256SUMS", "SHA2-256SUMS"]: continue
     let (name, hash) = parseSumsLine(line)
     if name.len == 0: continue
     if name == fileName: return hash

@@ -174,6 +174,15 @@ suite "checksum files":
                      "putty.exe") == h
     check findInSums("SHA256(Wireshark-4.6.10.exe)=" & h & "\n", "Wireshark-4.6.10.exe") == h
     check findInSums("SHA256 (x.iso) = " & h & "\n", "x.iso") == h
+  test "sectioned files: only the SHA-256 section counts":
+    let sha = "a".repeat(64)
+    let b3 = "b".repeat(64)
+    let text = "### MD5SUMS:\n" & "c".repeat(32) & "  x.iso\n\n### B3SUMS:\n" & b3 &
+               "  x.iso\n\n### SHA256SUMS:\n" & sha & "  x.iso\n"
+    check findInSums(text, "x.iso") == sha
+    check findInSums("### B3SUMS:\n" & b3 & "  y.iso\n", "y.iso") == ""
+    check findInSums("# a comment\n" & sha & "  z.iso\n", "z.iso") == sha
+
   test "the same name in two folders with different hashes is ambiguous":
     let text = "a".repeat(64) & "  w32/putty.exe\n" & "b".repeat(64) & "  w64/putty.exe\n"
     check findInSums(text, "putty.exe") == ""
