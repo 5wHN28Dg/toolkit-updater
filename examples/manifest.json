@@ -1,0 +1,52 @@
+{
+  "items": [
+    {
+      "name": "Ventoy (Windows package)",
+      "type": "github_release",
+      "repo": "ventoy/Ventoy",
+      "asset": "ventoy-*-windows.zip",
+      "dir": "ventoy/packages",
+      "check_every_hours": 24
+    },
+    {
+      "name": "Rufus",
+      "type": "github_release",
+      "repo": "pbatard/rufus",
+      "asset": "rufus-?.??.exe",
+      "dir": "Programs/Rufus",
+      "check_every_hours": 24
+    },
+    {
+      "name": "Rescuezilla",
+      "type": "github_release",
+      "repo": "rescuezilla/rescuezilla",
+      "asset": "rescuezilla-*-64bit.noble.iso",
+      "dir": "Live_Operating_Systems",
+      "check_every_hours": 168
+    },
+    {
+      "name": "LocalSend",
+      "type": "github_release",
+      "repo": "localsend/localsend",
+      "asset": "LocalSend-?.*-windows-x86-64.exe",
+      "dir": "Programs/LocalSend",
+      "check_every_hours": 24
+    },
+    {
+      "name": "RustDesk",
+      "type": "github_release",
+      "repo": "rustdesk/rustdesk",
+      "asset": "rustdesk-*-x86_64.exe",
+      "dir": "Programs/RustDesk",
+      "check_every_hours": 24
+    },
+    {
+      "name": "NanaZip",
+      "type": "github_release",
+      "repo": "M2Team/NanaZip",
+      "asset": "NanaZip_*.msixbundle",
+      "dir": "Programs/NanaZip",
+      "check_every_hours": 24
+    }
+  ]
+}
