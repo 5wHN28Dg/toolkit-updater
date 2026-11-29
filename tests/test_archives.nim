@@ -182,6 +182,19 @@ suite "checksum files":
     check findInSums(text, "x.iso") == sha
     check findInSums("### B3SUMS:\n" & b3 & "  y.iso\n", "y.iso") == ""
     check findInSums("# a comment\n" & sha & "  z.iso\n", "z.iso") == sha
+    # Plain comments never hide entries.
+    for c in ["# SHA256 checksums", "# Checksums", "# file: SHA256SUMS", "# see also MD5SUMS",
+              "#SUMS", "## SHA-256 sums", "# Generated SUMS"]:
+      check findInSums(c & "\n" & sha & "  z.iso\n", "z.iso") == sha
+    # Other spellings of headings are recognised, in both directions.
+    for h in ["### SHA256 SUMS", "### SHA-256SUMS", "### SHA256SUM", "### SHA256SUMS.txt",
+              "# SHA256", "SHA256SUMS:", "## sha256sums", "### SHA2-256SUMS:"]:
+      check findInSums("### B3SUMS:\n" & b3 & "  x.iso\n" & h & "\n" & sha & "  x.iso\n",
+                       "x.iso") == sha
+    for h in ["# BLAKE3", "# SHA3-256", "### B3SUMS for older files:",
+              "### BLAKE3-256-CHECKSUMS:", "B3SUMS:"]:
+      check findInSums("### SHA256SUMS:\n" & sha & "  y.iso\n" & h & "\n" & b3 & "  x.iso\n",
+                       "x.iso") == ""
 
   test "the same name in two folders with different hashes is ambiguous":
     let text = "a".repeat(64) & "  w32/putty.exe\n" & "b".repeat(64) & "  w64/putty.exe\n"

@@ -84,26 +84,42 @@ proc parseSumsLine(line: string): (string, string) =
   if name.startsWith("./"): name = name[2 .. ^1]
   (name, parts[0].toLowerAscii)
 
+proc headingAlgorithm(line: string): string =
+  ## For a section heading in a multi-algorithm checksum file ("### B3SUMS:",
+  ## "# SHA-256 checksums", "SHA256SUMS:"), the algorithm it names, such as
+  ## "SHA256" or "BLAKE3"; "" for any other line.
+  var norm = ""
+  for c in line.toUpperAscii:
+    if c in {'A'..'Z', '0'..'9'}: norm.add c
+  # Longest names first, so "SHA256" isn't read as "SHA2".
+  const names = ["SHA3512", "SHA3384", "SHA3256", "SHA3224", "SHA2512", "SHA2384",
+                 "SHA2256", "SHA2224", "SHA512", "SHA384", "SHA256", "SHA224", "SHA1",
+                 "BLAKE2B", "BLAKE2S", "BLAKE3", "BLAKE2", "CRC32", "XXH64", "XXH3",
+                 "MD5", "B2", "B3"]
+  for n in names:
+    if norm.startsWith(n):
+      return if n == "SHA2256": "SHA256" else: n
+  ""
+
 proc findInSums*(text, fileName: string): string =
   ## Finds the SHA-256 for `fileName` in a checksum file. An exact name match
   ## wins; otherwise a name under a folder ("w64/putty.exe") counts when every
   ## such entry agrees on the hash. Returns "" when not listed or ambiguous.
   var underFolder: seq[string]
-  # Files like Clonezilla's CHECKSUMS.TXT hold several algorithms under
-  # headings ("### SHA256SUMS:", "### B3SUMS:"). BLAKE3 hashes look exactly
-  # like SHA-256 ones, so under a heading only a SHA-256 section counts.
+  # Files like Clonezilla's CHECKSUMS.TXT list several algorithms under
+  # headings ("### SHA256SUMS:", "### B3SUMS:"), and BLAKE3 hashes look just
+  # like SHA-256 ones. After a heading, only a SHA-256 section counts.
   var section = ""
   for raw in text.splitLines:
     let line = raw.strip
     if line.len == 0: continue
-    if line.startsWith('#'):
-      let heading = line.strip(chars = {'#', ' ', ':'}).toUpperAscii
-      if heading.len > 0 and heading.len <= 16 and heading.endsWith("SUMS"):
-        section = heading
-      continue
-    if section.len > 0 and section notin ["SHA256SUMS", "SHA2-256SUMS"]: continue
     let (name, hash) = parseSumsLine(line)
-    if name.len == 0: continue
+    if name.len == 0:
+      if line.startsWith('#') or line.endsWith(':'):
+        let algo = headingAlgorithm(line)
+        if algo.len > 0: section = algo
+      continue
+    if section.len > 0 and section != "SHA256": continue
     if name == fileName: return hash
     if name.endsWith("/" & fileName): underFolder.add hash
   if underFolder.len > 0 and underFolder.allIt(it == underFolder[0]):
