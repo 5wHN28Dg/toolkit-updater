@@ -243,3 +243,87 @@ suite "review round 2 fixes":
     check res.len == 2
     check not res[0].ok
     check res[1].ok
+
+suite "review round 3 fixes":
+  setup:
+    let root = getTempDir() / "toolkit-updater-fixes3-" & $getCurrentProcessId()
+    removeDir(root)
+    createDir(root / dataDirName)
+    let net = FakeNet()
+  teardown:
+    for f in walkDirRec(root, yieldFilter = {pcDir}):
+      setFilePermissions(f, {fpUserRead, fpUserWrite, fpUserExec})
+    removeDir(root)
+
+  test "a failed removal of the old version still records the new install":
+    net.files["https://e.com/x-1.iso"] = "1"
+    net.files["https://e.com/x-2.iso"] = "2"
+    proc m(v: string): Manifest =
+      parseManifest("{\"items\":[{\"name\":\"X\",\"type\":\"url\",\"url\":\"https://e.com/x-" & v &
+        ".iso\",\"version\":\"" & v & "\",\"dir\":\"ISOS\",\"sha256\":\"" & sha256Of(v) & "\"}]}")
+    check runUpdate(root, m("1"), net.http, 1, Options())[0].action == aUpdated
+    let m2 = parseManifest("{\"items\":[{\"name\":\"X\",\"type\":\"url\",\"url\":\"https://e.com/x-2.iso\"," &
+      "\"version\":\"2\",\"dir\":\"isos\",\"sha256\":\"" & sha256Of("2") & "\"}]}")
+    setFilePermissions(root / "ISOS", {fpUserRead, fpUserExec}) # old file can't be removed
+    let res = runUpdate(root, m2, net.http, 2, Options())
+    check res[0].action == aUpdated
+    check "could not remove" in res[0].message
+    check loadState(statePath(root))["X"].version == "2"
+    check loadState(statePath(root))["X"].file == "isos/x-2.iso"
+
+  test "the filesystem decides aliasing: a name that is the same file is owned":
+    # Simulate exFAT folding σ and ς to one file with a hard link.
+    net.files["https://e.com/A.iso"] = "a"
+    net.files["https://e.com/b/ς.iso"] = "b"
+    let mA = """{"name":"A","type":"url","url":"https://e.com/A.iso","version":"1",
+      "path":"isos/σ.iso","sha256":"""" & sha256Of("a") & "\"}"
+    let mB = """{"name":"B","type":"url","url":"https://e.com/b/ς.iso","version":"1",
+      "dir":"isos","sha256":"""" & sha256Of("b") & "\"}"
+    check runUpdate(root, parseManifest("{\"items\":[" & mA & "]}"), net.http, 1, Options())[0].action == aUpdated
+    createHardlink(root / "isos/σ.iso", root / "isos/ς.iso")
+    let res = runUpdate(root, parseManifest("{\"items\":[" & mA & "," & mB & "]}"), net.http, 2, Options())
+    check res[1].action == aFailed
+    check "belongs to item" in res[1].message
+    check readFile(root / "isos/σ.iso") == "a"
+
+  test "check agrees with update when an earlier item frees a file":
+    net.files["https://e.com/A.iso"] = "a"
+    net.files["https://e.com/B.iso"] = "b"
+    discard runUpdate(root, manifestOf(urlItem("A", "x.iso", "a")), net.http, 1, Options())
+    var m = manifestOf(urlItem("A", "y.iso", "a"), urlItem("B", "x.iso", "b"))
+    let dry = runUpdate(root, m, net.http, 2, Options(dryRun: true))
+    check dry[0].action == aWouldUpdate
+    check dry[1].action == aWouldUpdate
+    let real = runUpdate(root, m, net.http, 2, Options())
+    check real[0].action == aUpdated
+    check real[1].action == aUpdated
+
+  test "two path items can swap files":
+    net.files["https://e.com/A.iso"] = "a"
+    net.files["https://e.com/B.iso"] = "b"
+    discard runUpdate(root, manifestOf(urlItem("A", "x.iso", "a"), urlItem("B", "y.iso", "b")),
+                      net.http, 1, Options())
+    let res = runUpdate(root, manifestOf(urlItem("A", "y.iso", "a"), urlItem("B", "x.iso", "b")),
+                        net.http, 2, Options())
+    check res[0].action == aUpdated
+    check res[1].action == aUpdated
+    check readFile(root / "y.iso") == "a"
+    check readFile(root / "x.iso") == "b"
+
+  test "a failed state save is reported and stops the run":
+    net.files["https://e.com/A.iso"] = "a"
+    net.files["https://e.com/B.iso"] = "b"
+    createDir(statePath(root)) # a folder where state.json should be
+    let res = runUpdate(root, manifestOf(urlItem("A", "a.iso", "a"), urlItem("B", "b.iso", "b")),
+                        net.http, 1, Options())
+    check res.len == 2
+    check res[0].action == aUpdated
+    check res[1].action == aFailed
+    check "could not save state" in res[1].message
+
+  test "syncFile reports errors":
+    expect OSError:
+      syncFile(root / "does-not-exist")
+
+  test "a + in a download URL stays a +":
+    check fileNameFromUrl("https://e.com/a+b.iso") == "a+b.iso"

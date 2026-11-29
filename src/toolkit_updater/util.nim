@@ -87,7 +87,7 @@ proc findInSums*(text, fileName: string): string =
 
 proc fileNameFromUrl*(url: string): string =
   let path = parseUri(url).path
-  result = decodeUrl(path[path.rfind('/') + 1 .. ^1])
+  result = decodeUrl(path[path.rfind('/') + 1 .. ^1], decodePlus = false)
 
 proc isSafeFileName*(name: string): bool =
   ## A plain file name we are willing to create: no folders, no names that

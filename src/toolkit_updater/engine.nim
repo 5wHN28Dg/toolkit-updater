@@ -2,7 +2,7 @@
 ## differs from what is installed, download into the cache, verify, and move it
 ## into place. A file is only ever replaced by a fully downloaded, verified one.
 
-import std/[os, sets, tables]
+import std/[os, sets, strutils, tables]
 import manifest, state, adapters, util
 
 type
@@ -41,18 +41,31 @@ proc targetFile(item: Item, r: Resolved): string =
   if item.path.len > 0: normRel(item.path)
   else: normRel(item.dir & "/" & r.fileName)
 
-proc ownerOf(st: State, m: Manifest, rel, exceptName: string): string =
-  ## Name of another current item that owns `rel` (its manifest `path`, or
-  ## the file it has installed), or "". Items no longer in the manifest
-  ## don't count, so renaming an item doesn't lock its file.
-  var names: HashSet[string]
+proc isSameFile(a, b: string): bool =
+  try: sameFile(a, b) except OSError: false
+
+proc ownerOf(root: string, st: State, m: Manifest, rel, exceptName: string): string =
+  ## Name of another current item that owns `rel`, or "". A `path` item owns
+  ## its manifest path; a `dir` item owns the file it has installed. Items no
+  ## longer in the manifest don't count, so renaming an item frees its file.
+  ## Besides comparing names, ask the filesystem whether `rel` already *is*
+  ## the owned file: exFAT folds names in ways a string compare can't match.
+  let target = root / rel
+  let targetExists = fileExists(target)
+  var dirItems: HashSet[string]
   for it in m.items:
-    names.incl it.name
-    if it.name != exceptName and it.path.len > 0 and samePath(it.path, rel):
-      return it.name
+    if it.name == exceptName: continue
+    if it.path.len > 0:
+      if samePath(it.path, rel) or
+          (targetExists and isSameFile(target, root / it.path)):
+        return it.name
+    else:
+      dirItems.incl it.name
   for name, s in st.pairs:
-    if name != exceptName and name in names and s.file.len > 0 and samePath(s.file, rel):
-      return name
+    if name in dirItems and s.file.len > 0:
+      if samePath(s.file, rel) or
+          (targetExists and isSameFile(target, root / s.file)):
+        return name
   ""
 
 proc specOf(item: Item): string =
@@ -62,11 +75,8 @@ proc specOf(item: Item): string =
            item.sha256 & "\0" & item.checksumUrl & "\0" & pathKey(item.path) & "\0" &
            pathKey(item.dir) & "\0" & $item.allowUnverified)
 
-proc isSameFile(a, b: string): bool =
-  try: sameFile(a, b) except OSError: false
-
-proc checkOwner(st: State, m: Manifest, rel, name: string) =
-  let owner = ownerOf(st, m, rel, name)
+proc checkOwner(root: string, st: State, m: Manifest, rel, name: string) =
+  let owner = ownerOf(root, st, m, rel, name)
   if owner.len > 0:
     raise newException(SourceError, rel & " belongs to item \"" & owner & "\"")
 
@@ -74,7 +84,7 @@ proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
              http: Http, now: int64): Outcome =
   let rel = targetFile(item, r)
   let dest = root / rel
-  checkOwner(st, m, rel, item.name)
+  checkOwner(root, st, m, rel, item.name)
   let part = cacheDir(root) / cacheName(item.name)
   createDir(cacheDir(root))
   if fileExists(part): removeFile(part)
@@ -89,21 +99,27 @@ proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
     moveFile(part, dest)
     syncDir(dest.parentDir)
     let old = st.getOrDefault(item.name)
+    # Record the new install first: it is in place whatever happens next.
+    st[item.name] = ItemState(version: r.version, sha256: got, file: rel,
+                              spec: specOf(item), lastChecked: now)
+    result = Outcome(name: item.name, action: aUpdated, fromVersion: old.version,
+                     toVersion: r.version)
+    var notes: seq[string]
+    if r.sha256.len == 0:
+      notes.add "installed WITHOUT checksum verification"
     # Remove the previous file only if this tool installed it, it sits in
     # the same folder under a different name (tool-1.2.iso -> tool-1.3.iso),
     # and no other item claims it.
     let oldPath = root / old.file
     if old.file.len > 0 and not samePath(old.file, rel) and isSafeRelative(old.file) and
         samePath(parentDir(normRel(old.file)), parentDir(rel)) and
-        ownerOf(st, m, old.file, item.name).len == 0 and
+        ownerOf(root, st, m, old.file, item.name).len == 0 and
         fileExists(oldPath) and not isSameFile(oldPath, dest):
-      removeFile(oldPath)
-    st[item.name] = ItemState(version: r.version, sha256: got, file: rel,
-                              spec: specOf(item), lastChecked: now)
-    result = Outcome(name: item.name, action: aUpdated, fromVersion: old.version,
-                     toVersion: r.version)
-    if r.sha256.len == 0:
-      result.message = "installed WITHOUT checksum verification"
+      try:
+        removeFile(oldPath)
+      except OSError as e:
+        notes.add "could not remove previous version " & old.file & ": " & e.msg
+    result.message = notes.join("; ")
   finally:
     if fileExists(part): removeFile(part)
 
@@ -129,7 +145,10 @@ proc processItem(root: string, m: Manifest, item: Item, st: var State, http: Htt
     return Outcome(name: item.name, action: aUpToDate, fromVersion: cur.version,
                    toVersion: r.version)
   if opts.dryRun:
-    checkOwner(st, m, targetFile(item, r), item.name)
+    let rel = targetFile(item, r)
+    checkOwner(root, st, m, rel, item.name)
+    # Track the simulated install so later items see what update would see.
+    st.mgetOrPut(item.name, ItemState()).file = rel
     return Outcome(name: item.name, action: aWouldUpdate, fromVersion: cur.version,
                    toVersion: r.version)
   install(root, m, item, r, st, http, now)

@@ -46,7 +46,7 @@ the drive already has:
 ```
 <root>/.toolkit-updater/
 ├── manifest.json   # what should be on the drive (you write this)
-├── state.json      # what is installed: version, hash, file (the tool writes this)
+├── state.json      # what is installed: version, hash, file, manifest fingerprint (the tool writes this)
 └── cache/          # partial downloads, emptied after each item
 ```
 
@@ -68,8 +68,9 @@ The first install overwrites any file already at the target path. Paths are
 relative to `--root`, can't escape it, can't point into `.toolkit-updater/`,
 and no part of them may end in a dot or space (Windows and exFAT drop those,
 so two spellings would name one file). Letter case is ignored when comparing
-paths, as on exFAT. Two items can't install the same file; the second one
-fails with a message naming the first. Renaming or removing an item releases
+paths, as on exFAT, and before writing or deleting, the tool also asks the
+filesystem whether two names are really one file. Two items can't install the
+same file; one of them fails with a message naming the other. Renaming or removing an item releases
 its file.
 
 ### `github_release`
@@ -95,7 +96,7 @@ The release tag is the version.
 | field | meaning |
 |---|---|
 | `sha256` | expected hash; when set, it overrides any upstream checksum. On a `github_release` item this pins one release: the next release will fail the check until you update or remove it |
-| `check_every_hours` | skip the upstream check if the last one was this recent (0 = always, max 87600). Editing the item in the manifest makes the next run check it right away |
+| `check_every_hours` | skip the upstream check if the last one was this recent (0 = always, max 87600). Editing what the item downloads or where it goes makes the next run check it right away |
 | `allow_unverified` | install even when no checksum is available (off by default) |
 
 Without a checksum from GitHub, a checksum file, or `sha256`, an item is
