@@ -2,7 +2,7 @@
 ## differs from what is installed, download into the cache, verify, and move it
 ## into place. A file is only ever replaced by a fully downloaded, verified one.
 
-import std/[os, sequtils, sets, strutils, tables]
+import std/[json, os, sequtils, sets, strutils, tables]
 import manifest, state, adapters, util, archive
 
 type
@@ -174,7 +174,9 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
     raise newException(SourceError, rel & " is a file, not a folder")
   let cur = st.getOrDefault(item.name)
   let ownFolder = samePath(cur.file, rel)
-  let stage = cacheDir(root) / cacheBase(item.name) & ".new"
+  let base = cacheDir(root) / cacheBase(item.name)
+  let stage = base & ".new"
+  let pendingPath = base & ".pending"
   if symlinkExists(stage): removeFile(stage)
   removeDir(stage)
   try:
@@ -182,25 +184,47 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
     let shipped = fileHashes(stage)
     # Names are compared the way exFAT does: ignoring case.
     var newHash: Table[string, string]
-    for (r, h) in shipped: newHash[pathKey(r)] = h
+    var newDirs: HashSet[string] # folders the new version's files sit in
+    for (r, h) in shipped:
+      newHash[pathKey(r)] = h
+      var d = r
+      while '/' in d:
+        d = d[0 ..< d.rfind('/')]
+        newDirs.incl pathKey(d)
     var newSet: HashSet[string]
     for k in newHash.keys: newSet.incl k
-    var before: Table[string, string] # what the previous version shipped
+    # Files this item shipped before: the recorded install, plus whatever an
+    # interrupted run had started installing (noted in `pendingPath`).
+    var before: Table[string, string]
+    var beforeNames: seq[(string, string)]
     if ownFolder:
-      for (r, h) in cur.files: before[pathKey(r)] = h
+      for (r, h) in cur.files: beforeNames.add (r, h)
+    if fileExists(pendingPath):
+      try:
+        for k, v in parseFile(pendingPath).getFields:
+          if isSafeRelative(k) and normRel(k).split('/').allIt(isSafeFileName(it)):
+            beforeNames.add (normRel(k), v.getStr)
+      except CatchableError: discard
+    for (r, h) in beforeNames: before[pathKey(r)] = h
+    let plainOld = if not ownFolder and cur.file.len > 0 and isSafeRelative(cur.file) and
+                       pathKey(cur.file).startsWith(pathKey(rel) & "/"):
+                     normRel(cur.file).relativePath(rel)
+                   else: ""
     # A folder this item doesn't own yet may only hold its previous plain
-    # download, or files that already are this version (an interrupted run).
+    # download, or files this item shipped or is shipping.
     if dirExists(dest) and not ownFolder:
       for f in walkDirRec(dest, yieldFilter = {pcFile, pcLinkToFile, pcDir, pcLinkToDir},
                           relative = true):
         let k = pathKey(f)
         let full = dest / f
+        let isFile = fileExists(full) and not symlinkExists(full)
         let ok =
-          samePath(rel & "/" & f, cur.file) or
+          (plainOld.len > 0 and (k == pathKey(plainOld) or
+                                 pathKey(plainOld).startsWith(k & "/"))) or
           (dirExists(full) and not symlinkExists(full) and
-            toSeq(newSet.items).anyIt(it.startsWith(k & "/"))) or
-          (fileExists(full) and not symlinkExists(full) and k in newHash and
-            sha256File(full) == newHash[k])
+            (k in newDirs or toSeq(before.keys).anyIt(it.startsWith(k & "/")))) or
+          (isFile and k in newHash and sha256File(full) == newHash[k]) or
+          (isFile and k in before and sha256File(full) == before[k])
         if not ok:
           raise newException(SourceError, rel & " already has files that this item didn't " &
             "install; empty or move that folder first")
@@ -209,48 +233,62 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
     for (r, _) in shipped:
       if throughSymlink(root, rel & "/" & r):
         raise newException(SourceError, rel & "/" & r & " goes through a symbolic link")
+    # Set-aside copies never take a name either version ships.
+    var reserved = newSet + newDirs
+    for k in before.keys:
+      reserved.incl k
+    # Note what this run installs, so an interrupted run can be finished.
+    var pending = newJObject()
+    for (r, h) in beforeNames: pending[r] = %h
+    for (r, h) in shipped: pending[r] = %h
+    writeFile(pendingPath, $pending)
+    syncFile(pendingPath)
+    proc ours(path, key: string): bool =
+      ## An unchanged file this item shipped (before, or as its plain download).
+      fileExists(path) and not symlinkExists(path) and (
+        (key in before and sha256File(path) == before[key]) or
+        (plainOld.len > 0 and key == pathKey(plainOld) and sha256File(path) == cur.sha256))
     var aside, keptEdited: seq[string]
     createDir(dest)
     # 1. Put each new file in place.
     for (r, h) in shipped:
       var p = dest
+      var sub = ""
       let parts = r.split('/')
       for part in parts[0 ..< ^1]:
         p = p / part
-        if fileExists(p): aside.add moveAside(p, dest, newSet)
+        sub = if sub.len == 0: part else: sub & "/" & part
+        if fileExists(p):
+          if ours(p, pathKey(sub)): removeFile(p)
+          else: aside.add moveAside(p, dest, reserved)
         if not dirExists(p): createDir(p)
       let target = dest / r
       if dirExists(target):
-        aside.add moveAside(target, dest, newSet)
+        aside.add moveAside(target, dest, reserved)
       elif fileExists(target):
-        let present = sha256File(target)
-        if present == h: continue # already this version (e.g. an interrupted run)
-        let old = before.getOrDefault(pathKey(r))
-        if old == h and present != old:
-          keptEdited.add r # you edited it and the new version didn't change it
-          continue
-        if old != present: # added or edited by you
-          aside.add moveAside(target, dest, newSet)
+        if sha256File(target) == h: continue # already this version
+        if not ours(target, pathKey(r)): # added, edited or damaged
+          aside.add moveAside(target, dest, reserved)
       moveFile(stage / r, target)
-    # 2. Remove files only the previous version shipped, if still unchanged.
-    if ownFolder:
-      for (r, h) in cur.files:
-        if pathKey(r) in newSet or not isSafeRelative(r): continue
-        let t = dest / r
-        if throughSymlink(root, rel & "/" & r) or not fileExists(t): continue
-        if sha256File(t) == h:
-          removeFile(t)
-          pruneEmpty(t.parentDir, dest)
-        else:
-          keptEdited.add r
+    # 2. Remove files only an earlier version shipped, if still unchanged.
+    let asideKeys = toHashSet(aside.mapIt(pathKey(it.relativePath(dest))))
+    for (r, h) in beforeNames:
+      let k = pathKey(r)
+      if k in newSet or k in asideKeys or not isSafeRelative(r): continue
+      let t = dest / r
+      if throughSymlink(root, rel & "/" & r) or not fileExists(t): continue
+      if sha256File(t) == h:
+        removeFile(t)
+        pruneEmpty(t.parentDir, dest)
+      elif r notin keptEdited:
+        keptEdited.add r
     # 3. Turning a plain download into a folder: remove that download if it
-    # is this item's, inside this folder, unchanged, and not a new file.
-    if not ownFolder and cur.file.len > 0 and isSafeRelative(cur.file) and
-        pathKey(cur.file).startsWith(pathKey(rel) & "/") and
-        pathKey(normRel(cur.file).relativePath(rel)) notin newSet and
+    # is still unchanged, not a new file, and nobody else's.
+    if plainOld.len > 0 and pathKey(plainOld) notin newSet and
         ownerOf(root, st, m, cur.file, item.name, installing = false).len == 0 and
         fileExists(root / cur.file) and sha256File(root / cur.file) == cur.sha256:
       removeFile(root / cur.file)
+      pruneEmpty((root / cur.file).parentDir, dest)
     syncDir(dest)
     st[item.name] = ItemState(version: version, sha256: treeHash(shipped), files: shipped,
                               sourceSha256: sourceHash, file: rel, spec: specOf(item),
@@ -258,7 +296,9 @@ proc placeFolder(root: string, m: Manifest, item: Item, st: var State, zipPath,
     if aside.len > 0:
       notes.add "kept your copies as: " & aside.mapIt(it.relativePath(root)).join(", ")
     if keptEdited.len > 0:
-      notes.add "left your edited " & keptEdited.join(", ")
+      notes.add "left your edited " & keptEdited.join(", ") &
+        " (the new version no longer ships them)"
+    removeFile(pendingPath)
   finally:
     if symlinkExists(stage): removeFile(stage)
     removeDir(stage)

@@ -40,13 +40,13 @@ proc loadState*(path: string): State =
       version: node{"version"}.getStr,
       sha256: node{"sha256"}.getStr,
       sourceSha256: node{"source_sha256"}.getStr,
-      file: node{"file"}.getStr,
+      file: normRel(file),
       spec: node{"spec"}.getStr,
       files: (block:
         var fs: seq[(string, string)]
         for k, v in node{"files"}.getFields:
-          if isSafeRelative(k) and k.split({'/', '\\'}).allIt(isSafeFileName(it)):
-            fs.add (k, v.getStr)
+          if isSafeRelative(k) and normRel(k).split('/').allIt(isSafeFileName(it)):
+            fs.add (normRel(k), v.getStr)
         fs),
       lastChecked: (if lc != nil and lc.kind == JInt: lc.getBiggestInt.int64 else: 0))
 

@@ -502,16 +502,112 @@ suite "review fixes (PR 3, round 3)":
     check readFile(root / "Tools/App/x.before-update-2") == "B"
     check "x.before-update-2" in res[0].message
 
-  test "your edit to a file the new version didn't change is kept in place":
-    let z1 = zipOf({"app.exe": "v1", "config.ini": "defaults"})
+  test "a damaged or edited shipped file is repaired; your copy is set aside":
+    let z1 = zipOf({"app.exe": "v1", "lib.dll": "good"})
     net.files["https://e.com/a1.zip"] = z1
     discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
                       net.http, 1, Options())
-    writeFile(root / "Tools/App/config.ini", "tuned")
-    let z2 = zipOf({"app.exe": "v2", "config.ini": "defaults"})
+    writeFile(root / "Tools/App/lib.dll", "rotted")
+    let z2 = zipOf({"app.exe": "v2", "lib.dll": "good"})
+    net.files["https://e.com/a2.zip"] = z2
+    let m2 = manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2, version = "2"))
+    check runUpdate(root, m2, net.http, 2, Options())[0].action == aUpdated
+    check readFile(root / "Tools/App/lib.dll") == "good"
+    check readFile(root / "Tools/App/lib.dll.before-update") == "rotted"
+    check verifyInstalled(root, m2)[0].ok
+
+suite "review fixes (PR 3, round 4)":
+  setup:
+    let root = getTempDir() / "toolkit-updater-pr3r4-" & $getCurrentProcessId()
+    removeDir(root)
+    createDir(root / dataDirName)
+    let net = FakeNet()
+  teardown:
+    removeDir(root)
+
+  test "a set-aside copy never takes a name the old version shipped":
+    let z1 = zipOf({"cfg": "C1", "cfg.before-update": "Z"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    removeFile(root / "Tools/App/cfg.before-update")
+    writeFile(root / "Tools/App/cfg", "Z") # your edit, identical to an old shipped file
+    let z2 = zipOf({"cfg": "C2"})
     net.files["https://e.com/a2.zip"] = z2
     let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
                                               version = "2")), net.http, 2, Options())
     check res[0].action == aUpdated
-    check readFile(root / "Tools/App/config.ini") == "tuned"
-    check not fileExists(root / "Tools/App/config.ini.before-update")
+    check readFile(root / "Tools/App/cfg") == "C2"
+    check readFile(root / "Tools/App/cfg.before-update-2") == "Z"
+    check "cfg.before-update-2" in res[0].message
+
+  test "a set-aside copy never takes a folder name the new version ships":
+    let z1 = zipOf({"x/a": "a", "z": "z"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    writeFile(root / "Tools/App/x/mine", "mine")
+    let z2 = zipOf({"x": "now a file", "x.before-update/y": "y", "z": "z"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aUpdated
+    check readFile(root / "Tools/App/x.before-update-2/mine") == "mine"
+    check readFile(root / "Tools/App/x.before-update/y") == "y"
+
+  test "switching a plain download to a folder replaces the download, even when interrupted":
+    let z = zipOf({"app.exe": "unpacked"})
+    net.files["https://e.com/app.exe"] = "plain"
+    let plain = "{\"name\":\"App\",\"type\":\"url\",\"url\":\"https://e.com/app.exe\"," &
+      "\"version\":\"1\",\"dir\":\"Tools/App\",\"sha256\":\"" & sha256Of("plain") & "\"}"
+    discard runUpdate(root, manifestOf(plain), net.http, 1, Options())
+    net.files["https://e.com/app.zip"] = z
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/app.zip", "Tools/App", z)),
+                        net.http, 2, Options())
+    check res[0].action == aUpdated
+    check "before-update" notin res[0].message
+    check readFile(root / "Tools/App/app.exe") == "unpacked"
+
+  test "a plain download in a subfolder doesn't block switching to a folder":
+    net.files["https://e.com/tool.iso"] = "iso"
+    let plain = "{\"name\":\"App\",\"type\":\"url\",\"url\":\"https://e.com/tool.iso\"," &
+      "\"version\":\"1\",\"dir\":\"Tools/App/iso\",\"sha256\":\"" & sha256Of("iso") & "\"}"
+    discard runUpdate(root, manifestOf(plain), net.http, 1, Options())
+    let z = zipOf({"app.exe": "a"})
+    net.files["https://e.com/app.zip"] = z
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/app.zip", "Tools/App", z)),
+                        net.http, 2, Options())
+    check res[0].action == aUpdated
+    check not fileExists(root / "Tools/App/iso/tool.iso")
+    check not dirExists(root / "Tools/App/iso")
+
+  test "an interrupted first install is finished even after a newer release":
+    # The disk as an interrupted v2 install leaves it: one file moved in, the
+    # run's note in the cache, nothing recorded in state.
+    createDir(root / "Tools/App")
+    writeFile(root / "Tools/App/a.txt", "a2")
+    createDir(cacheDir(root))
+    writeFile(cacheDir(root) / ("App-" & sha256Of("App")[0 ..< 8] & ".pending"),
+              $(%*{"a.txt": sha256Of("a2"), "b.txt": sha256Of("b2")}))
+    let z3 = zipOf({"a.txt": "a3", "c.txt": "c3"})
+    net.files["https://e.com/v3.zip"] = z3
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/v3.zip", "Tools/App", z3,
+                                              version = "3")), net.http, 2, Options())
+    check res[0].action == aUpdated
+    check readFile(root / "Tools/App/a.txt") == "a3"
+    check readFile(root / "Tools/App/c.txt") == "c3"
+    check not fileExists(root / "Tools/App/a.txt.before-update")
+    check toSeq(walkDir(cacheDir(root))).len == 0
+
+  test "an unchanged old file where a folder is now needed is removed, not set aside":
+    let z1 = zipOf({"plugins": "old file", "app.exe": "v1"})
+    net.files["https://e.com/a1.zip"] = z1
+    discard runUpdate(root, manifestOf(item("App", "https://e.com/a1.zip", "Tools/App", z1)),
+                      net.http, 1, Options())
+    let z2 = zipOf({"plugins/x.dll": "x", "app.exe": "v2"})
+    net.files["https://e.com/a2.zip"] = z2
+    let res = runUpdate(root, manifestOf(item("App", "https://e.com/a2.zip", "Tools/App", z2,
+                                              version = "2")), net.http, 2, Options())
+    check res[0].action == aUpdated
+    check "before-update" notin res[0].message
+    check readFile(root / "Tools/App/plugins/x.dll") == "x"

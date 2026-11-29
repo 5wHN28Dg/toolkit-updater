@@ -135,11 +135,10 @@ Upgrades update the folder in place, file by file, and never delete anything
 of yours:
 
 - Each file of the new version is moved into place. If a file you added or
-  edited is in the way (or a file where the new version has a folder, or the
-  other way round), yours is renamed to `NAME.before-update` first, and the
+  edited (or one that got damaged) is in the way, or a file where the new
+  version has a folder or the other way round, yours is renamed to
+  `NAME.before-update` first (never to a name either version ships), and the
   update says so.
-- If you edited a file and the new version ships it unchanged from the old
-  one, your edit stays in place.
 - A file only the previous version shipped is removed if it is unchanged;
   if you edited it, it stays.
 - Everything else in the folder (settings the app saved, plugins, empty
@@ -147,9 +146,10 @@ of yours:
 
 Every path is checked (no symbolic links) before anything is moved. If a run
 stops halfway, the folder holds a mix of both versions until the next run,
-which finishes the job; this works for a first install too. (If a newer
-release comes out before that next run, files only the interrupted version
-shipped stay behind; they're harmless.) Paths recorded in `state.json` are
+which finishes the job, even for a first install and even if a newer release
+came out in between (the tool notes what it is installing in its cache
+before moving anything). Switching an item from a plain download to an
+unpacked folder replaces that download. Paths recorded in `state.json` are
 only trusted when they stay inside the root. `verify` checks every file the install
 shipped and ignores files added later.
 
