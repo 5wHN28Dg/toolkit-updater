@@ -10,5 +10,5 @@ namedBin["toolkit_updater"] = "toolkit-updater"
 
 # Dependencies
 
-requires "nim >= 2.0.0"
+requires "nim >= 2.4.0"
 requires "checksums >= 0.2.0"

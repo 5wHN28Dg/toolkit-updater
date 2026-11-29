@@ -2,6 +2,23 @@
 
 import std/[sequtils, strutils, uri]
 import checksums/sha2
+when defined(posix): import std/posix
+
+proc syncFile*(path: string) =
+  ## Force a file's data onto the drive, so a later rename can't land first.
+  when defined(posix):
+    let fd = posix.open(path.cstring, O_RDONLY)
+    if fd >= 0:
+      discard fsync(fd)
+      discard posix.close(fd)
+
+proc syncDir*(path: string) =
+  ## Force a folder's entries (renames, new files) onto the drive.
+  when defined(posix):
+    let fd = posix.open(path.cstring, O_RDONLY)
+    if fd >= 0:
+      discard fsync(fd)
+      discard posix.close(fd)
 
 proc matchGlob*(pattern, s: string): bool =
   ## `*` matches any run of characters, `?` matches one character.

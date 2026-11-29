@@ -1,15 +1,16 @@
 import std/[unittest, strutils]
 import toolkit_updater/manifest
 
-proc expectError(text, fragment: string) =
+proc expectError(text, fragment: string): bool =
   try:
     discard parseManifest(text)
     checkpoint "expected an error containing: " & fragment
-    fail()
+    return false
   except ManifestError as e:
     if fragment notin e.msg:
       checkpoint "got: " & e.msg
-      fail()
+      return false
+    return true
 
 suite "manifest":
   test "parses both kinds":
@@ -25,26 +26,26 @@ suite "manifest":
     check m.items[1].sha256 == "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789".toLowerAscii
 
   test "rejects paths that escape the root":
-    expectError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a","version":"1",
+    check expectError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a","version":"1",
       "path":"../outside.iso"}]}""", "relative")
-    expectError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a","version":"1",
+    check expectError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a","version":"1",
       "path":"/etc/passwd"}]}""", "relative")
-    expectError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a","version":"1",
+    check expectError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a","version":"1",
       "dir":"C:\\Windows"}]}""", "relative")
 
   test "requires exactly one of path or dir":
-    expectError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a","version":"1"}]}""",
+    check expectError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a","version":"1"}]}""",
       "exactly one")
-    expectError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a","version":"1",
+    check expectError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a","version":"1",
       "path":"a","dir":"b"}]}""", "exactly one")
 
   test "other validation":
-    expectError("""{"items":[{"name":"x","type":"ftp","path":"a"}]}""", "unknown type")
-    expectError("""{"items":[{"name":"x","type":"github_release","repo":"noslash",
+    check expectError("""{"items":[{"name":"x","type":"ftp","path":"a"}]}""", "unknown type")
+    check expectError("""{"items":[{"name":"x","type":"github_release","repo":"noslash",
       "asset":"*","path":"a"}]}""", "owner/name")
-    expectError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a","version":"1",
+    check expectError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a","version":"1",
       "path":"a","sha256":"xyz"}]}""", "64 hex")
-    expectError("""{"items":[
+    check expectError("""{"items":[
       {"name":"x","type":"url","url":"https://e.com/a","version":"1","path":"a"},
       {"name":"x","type":"url","url":"https://e.com/b","version":"1","path":"b"}]}""", "twice")
-    expectError("not json", "not valid JSON")
+    check expectError("not json", "not valid JSON")

@@ -1,8 +1,8 @@
 ## toolkit-updater: keeps the tools and ISOs on a USB toolkit drive up to date
 ## from a manifest stored on the drive itself.
 
-import std/[os, parseopt, strutils, times]
-import toolkit_updater/[manifest, engine, nethttp]
+import std/[os, parseopt, sequtils, strutils, times]
+import toolkit_updater/[manifest, state, engine, nethttp]
 
 const usage = """
 Usage: toolkit-updater <command> [options]
@@ -22,11 +22,14 @@ Options:
 Set GITHUB_TOKEN to raise GitHub's API rate limit.
 """
 
-proc main(): int =
+proc runCommand(command, root, only: string, force: bool): int
+
+proc run*(params: seq[string]): int =
+  ## The whole command line; returns the exit code.
   var command, root, only = ""
   var force = false
   root = getCurrentDir()
-  for kind, key, val in getopt():
+  for kind, key, val in getopt(params):
     case kind
     of cmdArgument:
       if command.len == 0: command = key
@@ -50,16 +53,23 @@ proc main(): int =
     return 2
   root = absolutePath(root)
 
-  let m =
-    try: loadManifest(manifestPath(root))
-    except ManifestError as e:
-      stderr.writeLine "error: " & e.msg
-      return 2
+  try:
+    return runCommand(command, root, only, force)
+  except ManifestError, StateError, IOError, OSError:
+    stderr.writeLine "error: " & getCurrentExceptionMsg()
+    if getCurrentException() of StateError:
+      stderr.writeLine "Fix or delete " & statePath(root) &
+        " (deleting it makes the next update re-download everything)."
+    return 2
+
+proc runCommand(command, root, only: string, force: bool): int =
+  let m = loadManifest(manifestPath(root))
+  if only.len > 0 and not m.items.anyIt(it.name == only):
+    raise newException(ManifestError, "no item named \"" & only & "\" in the manifest")
 
   if command == "verify":
     var bad = 0
-    for r in verifyInstalled(root, m):
-      if only.len > 0 and r.name != only: continue
+    for r in verifyInstalled(root, m, only):
       if not r.ok: inc bad
       echo (if r.ok: "ok      " else: "PROBLEM ") & r.name &
         (if r.file.len > 0: "  (" & r.file & ")" else: "") &
@@ -82,4 +92,4 @@ proc main(): int =
   if failed > 0: 1 else: 0
 
 when isMainModule:
-  quit main()
+  quit run(commandLineParams())

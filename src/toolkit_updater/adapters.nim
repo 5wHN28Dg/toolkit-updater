@@ -53,7 +53,7 @@ proc resolveGithub(item: Item, http: Http): Resolved =
 
   # GitHub publishes a SHA-256 per asset ("digest": "sha256:...").
   let digest = asset{"digest"}.getStr
-  if digest.startsWith("sha256:"):
+  if digest.startsWith("sha256:") and digest.len > "sha256:".len:
     result.sha256 = digest[7 .. ^1].toLowerAscii
   elif item.checksumAsset.len > 0:
     if sumsMatches.len != 1:

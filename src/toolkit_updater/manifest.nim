@@ -31,18 +31,34 @@ type
 
   ManifestError* = object of CatchableError
 
+const
+  dataDirName* = ".toolkit-updater" ## the tool's own folder under the root
+  maxCheckEveryHours = 24 * 365 * 10
+
 proc fail(msg: string) {.noreturn.} =
   raise newException(ManifestError, msg)
 
+proc normRel*(p: string): string =
+  ## One spelling per path: '/' separators, no empty or "." parts.
+  var parts: seq[string]
+  for part in p.split({'/', '\\'}):
+    if part.len > 0 and part != ".": parts.add part
+  parts.join("/")
+
+proc samePath*(a, b: string): bool =
+  ## USB drives are usually exFAT/FAT, which ignore letter case.
+  cmpIgnoreCase(normRel(a), normRel(b)) == 0
+
 proc isSafeRelative*(p: string): bool =
-  ## True when `p` stays inside the toolkit root: not absolute, no `..`.
+  ## True when `p` stays inside the toolkit root (not absolute, no `..`) and
+  ## outside the tool's own folder.
   if p.len == 0 or p.isAbsolute or p.startsWith('/') or p.startsWith('\\'):
     return false
   if p.len >= 2 and p[1] == ':': # Windows drive letter
     return false
-  for part in p.split({'/', '\\'}):
-    if part == "..":
-      return false
+  let parts = normRel(p).split('/')
+  if parts == @[""] or ".." in parts or cmpIgnoreCase(parts[0], dataDirName) == 0:
+    return false
   true
 
 proc str(node: JsonNode, key, ctx: string, required = false): string =
@@ -72,7 +88,10 @@ proc parseItem(node: JsonNode, index: int): Item =
     fail(ctx & ": set exactly one of \"path\" or \"dir\"")
   for p in [result.path, result.dir]:
     if p.len > 0 and not isSafeRelative(p):
-      fail(ctx & ": \"" & p & "\" must be relative to the toolkit root and not use ..")
+      fail(ctx & ": \"" & p & "\" must be relative to the toolkit root, not use .., " &
+           "and not point into " & dataDirName)
+  result.path = normRel(result.path)
+  result.dir = normRel(result.dir)
 
   case result.kind
   of skGithubRelease:
@@ -83,19 +102,28 @@ proc parseItem(node: JsonNode, index: int): Item =
     result.checksumAsset = node.str("checksum_asset", ctx)
   of skUrl:
     result.url = node.str("url", ctx, required = true)
-    if not (result.url.startsWith("https://") or result.url.startsWith("http://")):
-      fail(ctx & ": \"url\" must start with https:// or http://")
     result.version = node.str("version", ctx, required = true)
     result.checksumUrl = node.str("checksum_url", ctx)
   result.sha256 = node.str("sha256", ctx).toLowerAscii
   if result.sha256.len > 0 and
       (result.sha256.len != 64 or not result.sha256.allCharsInSet(HexDigits)):
     fail(ctx & ": \"sha256\" must be 64 hex characters")
+  if result.kind == skUrl:
+    # Over plain http anyone on the network can swap the file, so only a hash
+    # written in the manifest can vouch for it.
+    if result.url.startsWith("http://"):
+      if result.sha256.len == 0:
+        fail(ctx & ": a plain http:// \"url\" needs \"sha256\"; prefer https://")
+    elif not result.url.startsWith("https://"):
+      fail(ctx & ": \"url\" must start with https://")
+    if result.checksumUrl.len > 0 and not result.checksumUrl.startsWith("https://"):
+      fail(ctx & ": \"checksum_url\" must start with https://")
 
   if node.hasKey("check_every_hours"):
     let v = node["check_every_hours"]
-    if v.kind != JInt or v.getInt < 0:
-      fail(ctx & ": \"check_every_hours\" must be a whole number >= 0")
+    if v.kind != JInt or v.getBiggestInt < 0 or v.getBiggestInt > maxCheckEveryHours:
+      fail(ctx & ": \"check_every_hours\" must be a whole number from 0 to " &
+           $maxCheckEveryHours)
     result.checkEveryHours = v.getInt
   if node.hasKey("allow_unverified"):
     let v = node["allow_unverified"]
@@ -108,11 +136,17 @@ proc parseManifest*(text: string): Manifest =
     except JsonParsingError as e: fail("manifest is not valid JSON: " & e.msg)
   if root.kind != JObject or not root.hasKey("items") or root["items"].kind != JArray:
     fail("manifest must be an object with an \"items\" list")
-  var seen: HashSet[string]
+  var seen, targets: HashSet[string]
   for i, node in root["items"].elems:
     let item = parseItem(node, i)
     if item.name in seen: fail("item name \"" & item.name & "\" is used twice")
     seen.incl item.name
+    if item.path.len > 0:
+      let key = item.path.toLowerAscii
+      if key in targets:
+        fail("item \"" & item.name & "\": another item already writes the same file " &
+             item.path)
+      targets.incl key
     result.items.add item
 
 proc loadManifest*(path: string): Manifest =

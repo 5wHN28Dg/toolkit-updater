@@ -2,6 +2,7 @@
 ## machine the drive is plugged into sees the same state.
 
 import std/[json, os, tables]
+import util
 
 type
   ItemState* = object
@@ -25,11 +26,12 @@ proc loadState*(path: string): State =
     raise newException(StateError, "state file " & path & " is not a JSON object")
   for name, node in root.pairs:
     if node.kind != JObject: continue
+    let lc = node{"last_checked"}
     result[name] = ItemState(
       version: node{"version"}.getStr,
       sha256: node{"sha256"}.getStr,
       file: node{"file"}.getStr,
-      lastChecked: node{"last_checked"}.getBiggestInt.int64)
+      lastChecked: (if lc != nil and lc.kind == JInt: lc.getBiggestInt.int64 else: 0))
 
 proc saveState*(path: string, state: State) =
   ## Writes to a temporary file, then renames it over the old one, so an
@@ -41,4 +43,6 @@ proc saveState*(path: string, state: State) =
   createDir(path.parentDir)
   let tmp = path & ".tmp"
   writeFile(tmp, root.pretty & "\n")
+  syncFile(tmp)
   moveFile(tmp, path)
+  syncDir(path.parentDir)

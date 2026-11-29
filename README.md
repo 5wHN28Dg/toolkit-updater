@@ -3,14 +3,19 @@
 A tool to auto update my USB toolkit.
 
 You list what the drive should hold in a manifest that lives **on the drive**.
-`toolkit-updater` asks each upstream source for its newest release, downloads
-anything newer into a cache folder, checks its SHA-256, and only then moves it
-into place. An interrupted download or a bad checksum never touches the file
-that's already there.
+`toolkit-updater` asks each upstream source for its latest release. When that
+differs from what's installed (a different version, or a different expected
+hash), it downloads the file into a cache folder, checks its SHA-256, flushes it
+to the drive, and only then moves it into place. A failed download or a bad
+checksum never touches the file that's already there.
+
+Eject the drive properly after a run anyway: exFAT has no journal, so pulling
+it mid-write can still damage whatever was being written. `verify` will find
+that. Don't run two copies against the same drive at once.
 
 ## Build
 
-Needs Nim 2.x and OpenSSL.
+Needs Nim 2.4 or newer and OpenSSL.
 
 ```sh
 nimble build      # produces ./toolkit-updater
@@ -27,10 +32,11 @@ toolkit-updater verify --root:/run/media/$USER/Ventoy   # re-hash installed file
 
 `--only:NAME` limits a run to one item. `--force` ignores `check_every_hours`.
 Set `GITHUB_TOKEN` if you hit GitHub's anonymous rate limit (60 requests an
-hour). The token is only ever sent to `api.github.com`.
+hour). The token is only ever sent to `https://api.github.com`.
 
-The exit code is 0 when everything worked, 1 when an item failed, and 2 for a
-bad manifest or bad arguments.
+The exit code is 0 when everything worked, 1 when an item failed (or `verify`
+found a problem), and 2 for a bad manifest, an unreadable state file, or bad
+arguments.
 
 ## Files on the drive
 
@@ -51,18 +57,24 @@ See [`examples/manifest.json`](examples/manifest.json). Each item has a
 
 - `"path": "Programs/Rufus/rufus.exe"`: always saved under this exact name.
 - `"dir": "Live_Operating_Systems"`: saved under its upstream file name
-  (handy for Ventoy, whose menu shows file names). When a new version arrives
-  under a new name, the previous file is deleted, but only if this tool
-  installed it.
+  (handy for Ventoy, whose menu shows file names).
 
-Paths are relative to `--root` and can't escape it.
+When a new version is installed under a new name, the previous file is
+deleted, but only if this tool installed it, it's in the same folder, and no
+other item claims it. If you move an item to another folder, the old copy
+stays where it was.
+
+The first install overwrites any file already at the target path. Paths are
+relative to `--root`, can't escape it, and can't point into
+`.toolkit-updater/`. Letter case is ignored when comparing paths, as on exFAT.
+Two items can't use the same `path`.
 
 ### `github_release`
 
 | field | meaning |
 |---|---|
 | `repo` | `owner/name` |
-| `asset` | glob (`*`, `?`) that must match exactly one asset of the latest release |
+| `asset` | glob (`*` any run of characters, `?` one character) that must match exactly one asset of the latest release; if it matches none or several, the item fails and says so |
 | `checksum_asset` | optional glob for a `SHA256SUMS`-style asset, used when GitHub doesn't publish a digest for the asset |
 
 The release tag is the version.
@@ -71,16 +83,16 @@ The release tag is the version.
 
 | field | meaning |
 |---|---|
-| `url` | direct download link |
+| `url` | direct download link; must be `https://`, or `http://` with `sha256` set |
 | `version` | the version you pinned; change it (and the URL) to upgrade |
-| `checksum_url` | optional checksum file listing the download's file name |
+| `checksum_url` | optional `https://` checksum file listing the download's file name |
 
 ### Common fields
 
 | field | meaning |
 |---|---|
-| `sha256` | expected hash; when set, it overrides any upstream checksum |
-| `check_every_hours` | skip the upstream check if the last one was this recent (0 = always) |
+| `sha256` | expected hash; when set, it overrides any upstream checksum. On a `github_release` item this pins one release: the next release will fail the check until you update or remove it |
+| `check_every_hours` | skip the upstream check if the last one was this recent (0 = always, max 87600) |
 | `allow_unverified` | install even when no checksum is available (off by default) |
 
 Without a checksum from GitHub, a checksum file, or `sha256`, an item is

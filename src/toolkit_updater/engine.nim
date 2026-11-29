@@ -2,7 +2,7 @@
 ## differs from what is installed, download into the cache, verify, and move it
 ## into place. A file is only ever replaced by a fully downloaded, verified one.
 
-import std/[os, strutils, tables]
+import std/[os, tables]
 import manifest, state, adapters, util
 
 type
@@ -24,9 +24,6 @@ type
     dryRun*: bool  ## report what would change, touch nothing
     only*: string  ## run a single item by name
 
-const
-  dataDirName* = ".toolkit-updater"
-
 proc dataDir*(root: string): string = root / dataDirName
 proc manifestPath*(root: string): string = dataDir(root) / "manifest.json"
 proc statePath*(root: string): string = dataDir(root) / "state.json"
@@ -35,18 +32,32 @@ proc cacheDir*(root: string): string = dataDir(root) / "cache"
 proc cacheName(name: string): string =
   ## Item names are free text; make a safe file name for the partial download.
   for c in name:
+    if result.len >= 64: break
     result.add(if c in {'a'..'z', 'A'..'Z', '0'..'9', '-', '_', '.'}: c else: '_')
   result.add "-" & sha256Of(name)[0 ..< 8] & ".part"
 
 proc targetFile(item: Item, r: Resolved): string =
   ## Install location relative to the root, always with '/' separators.
-  if item.path.len > 0: item.path.replace('\\', '/')
-  else: item.dir.replace('\\', '/').strip(leading = false, chars = {'/'}) & "/" & r.fileName
+  if item.path.len > 0: normRel(item.path)
+  else: normRel(item.dir & "/" & r.fileName)
+
+proc ownerOf(st: State, rel, exceptName: string): string =
+  ## Name of another item whose installed file is `rel`, or "".
+  for name, s in st.pairs:
+    if name != exceptName and s.file.len > 0 and samePath(s.file, rel):
+      return name
+  ""
+
+proc isSameFile(a, b: string): bool =
+  try: sameFile(a, b) except OSError: false
 
 proc install(root: string, item: Item, r: Resolved, st: var State,
              http: Http, now: int64): Outcome =
   let rel = targetFile(item, r)
   let dest = root / rel
+  let owner = ownerOf(st, rel, item.name)
+  if owner.len > 0:
+    raise newException(SourceError, rel & " belongs to item \"" & owner & "\"")
   let part = cacheDir(root) / cacheName(item.name)
   createDir(cacheDir(root))
   if fileExists(part): removeFile(part)
@@ -56,14 +67,20 @@ proc install(root: string, item: Item, r: Resolved, st: var State,
     if r.sha256.len > 0 and got != r.sha256:
       raise newException(SourceError,
         "checksum mismatch for " & r.fileName & ": expected " & r.sha256 & ", got " & got)
+    syncFile(part)
     createDir(dest.parentDir)
     moveFile(part, dest)
+    syncDir(dest.parentDir)
     let old = st.getOrDefault(item.name)
-    # Remove the previous file only if this tool installed it and it now
-    # lives under a different name (e.g. tool-1.2.iso -> tool-1.3.iso).
-    if old.file.len > 0 and old.file != rel and isSafeRelative(old.file) and
-        fileExists(root / old.file):
-      removeFile(root / old.file)
+    # Remove the previous file only if this tool installed it, it sits in
+    # the same folder under a different name (tool-1.2.iso -> tool-1.3.iso),
+    # and no other item claims it.
+    let oldPath = root / old.file
+    if old.file.len > 0 and not samePath(old.file, rel) and isSafeRelative(old.file) and
+        samePath(parentDir(normRel(old.file)), parentDir(rel)) and
+        ownerOf(st, old.file, item.name).len == 0 and
+        fileExists(oldPath) and not isSameFile(oldPath, dest):
+      removeFile(oldPath)
     st[item.name] = ItemState(version: r.version, sha256: got, file: rel, lastChecked: now)
     result = Outcome(name: item.name, action: aUpdated, fromVersion: old.version,
                      toVersion: r.version)
@@ -76,13 +93,17 @@ proc processItem(root: string, item: Item, st: var State, http: Http,
                  now: int64, opts: Options): Outcome =
   let cur = st.getOrDefault(item.name)
   let installed = cur.file.len > 0 and fileExists(root / cur.file)
+  # A last check in the future (wrong clock) or before 1970 counts as stale.
+  let age = if cur.lastChecked <= 0 or cur.lastChecked > now: high(int64)
+            else: now - cur.lastChecked
   if not opts.force and item.checkEveryHours > 0 and installed and
-      now - cur.lastChecked < int64(item.checkEveryHours) * 3600:
+      age < int64(item.checkEveryHours) * 3600:
     return Outcome(name: item.name, action: aSkipped, fromVersion: cur.version)
 
   let r = resolve(item, http)
-  let sameTarget = cur.file == targetFile(item, r)
-  if installed and sameTarget and cur.version == r.version:
+  let sameTarget = samePath(cur.file, targetFile(item, r))
+  let sameBytes = r.sha256.len == 0 or r.sha256 == cur.sha256
+  if installed and sameTarget and sameBytes and cur.version == r.version:
     if not opts.dryRun:
       st[item.name].lastChecked = now
     return Outcome(name: item.name, action: aUpToDate, fromVersion: cur.version,
@@ -117,10 +138,11 @@ type
     ok*: bool
     message*: string
 
-proc verifyInstalled*(root: string, m: Manifest): seq[VerifyResult] =
-  ## Re-hashes every installed file and compares it with the recorded hash.
+proc verifyInstalled*(root: string, m: Manifest, only = ""): seq[VerifyResult] =
+  ## Re-hashes installed files and compares them with the recorded hashes.
   let st = loadState(statePath(root))
   for item in m.items:
+    if only.len > 0 and item.name != only: continue
     let s = st.getOrDefault(item.name)
     if s.file.len == 0:
       result.add VerifyResult(name: item.name, ok: false, message: "not installed")

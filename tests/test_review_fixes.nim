@@ -1,0 +1,147 @@
+## Regression tests for problems found in review of the first version.
+
+import std/[unittest, os, tables, json, strutils, httpclient]
+import toolkit_updater/[manifest, engine, adapters, state, util, nethttp]
+import toolkit_updater as cli
+
+type FakeNet = ref object
+  texts: Table[string, string]
+  files: Table[string, string]
+
+proc http(n: FakeNet): Http =
+  result.getText = proc (url: string): string =
+    if url notin n.texts: raise newException(IOError, "404 " & url)
+    n.texts[url]
+  result.download = proc (url, dest: string) =
+    if url notin n.files: raise newException(IOError, "404 " & url)
+    writeFile(dest, n.files[url])
+
+proc urlItem(name, target, content: string, version = "1", key = "path"): string =
+  "{\"name\":\"" & name & "\",\"type\":\"url\",\"url\":\"https://e.com/" & name &
+    ".iso\",\"version\":\"" & version & "\",\"" & key & "\":\"" & target &
+    "\",\"sha256\":\"" & sha256Of(content) & "\"}"
+
+proc manifestOf(items: varargs[string]): Manifest =
+  parseManifest("{\"items\":[" & items.join(",") & "]}")
+
+proc expectManifestError(text, fragment: string): bool =
+  try:
+    discard parseManifest(text)
+    checkpoint "expected an error containing: " & fragment
+    return false
+  except ManifestError as e:
+    if fragment notin e.msg:
+      checkpoint "got: " & e.msg
+      return false
+    return true
+
+suite "review fixes":
+  setup:
+    let root = getTempDir() / "toolkit-updater-fixes-" & $getCurrentProcessId()
+    removeDir(root)
+    createDir(root / dataDirName)
+    let net = FakeNet()
+    net.files["https://e.com/X.iso"] = "x"
+  teardown:
+    removeDir(root)
+
+  test "re-spelling the same path never deletes the installed file":
+    discard runUpdate(root, manifestOf(urlItem("X", "isos/x.iso", "x")), net.http, 1, Options())
+    for spelling in ["isos/./x.iso", "isos//x.iso", "ISOS/X.iso", "isos\\x.iso"]:
+      let res = runUpdate(root, manifestOf(urlItem("X", spelling, "x")), net.http, 2, Options())
+      check res[0].action == aUpToDate
+      check fileExists(root / "isos/x.iso")
+
+  test "two items may not share a target file":
+    check expectManifestError("{\"items\":[" & urlItem("A", "t.iso", "a") & "," &
+                        urlItem("B", "./T.iso", "b") & "]}", "same file")
+
+  test "an installed file recorded by another item is never deleted":
+    net.files["https://e.com/B.iso"] = "b"
+    discard runUpdate(root, manifestOf(urlItem("X", "isos/x.iso", "x"),
+                                       urlItem("B", "isos/b.iso", "b")), net.http, 1, Options())
+    var st = loadState(statePath(root))
+    st["X"].file = "isos/b.iso" # as if X once owned b.iso
+    saveState(statePath(root), st)
+    discard runUpdate(root, manifestOf(urlItem("X", "isos/x.iso", "x"),
+                                       urlItem("B", "isos/b.iso", "b")), net.http, 2, Options())
+    check fileExists(root / "isos/b.iso")
+
+  test "old file is only removed from the folder the item installs into":
+    createDir(root / "Documents")
+    writeFile(root / "Documents/thesis.docx", "precious")
+    saveState(statePath(root), {"X": ItemState(version: "0", file: "Documents/thesis.docx")}.toTable)
+    let res = runUpdate(root, manifestOf(urlItem("X", "isos", "x", key = "dir")), net.http, 1, Options())
+    check res[0].action == aUpdated
+    check fileExists(root / "Documents/thesis.docx")
+
+  test "extreme last_checked and check interval values do not crash":
+    saveState(statePath(root), {"X": ItemState(version: "0", file: "isos/X.iso",
+                                lastChecked: low(int64))}.toTable)
+    createDir(root / "isos")
+    writeFile(root / "isos/X.iso", "old")
+    var m = manifestOf(urlItem("X", "isos", "x", key = "dir"))
+    m.items[0].checkEveryHours = 1
+    check runUpdate(root, m, net.http, 10, Options())[0].action == aUpdated
+    # A clock set far in the future must not make the item skip forever.
+    var st = loadState(statePath(root))
+    st["X"].lastChecked = high(int64)
+    st["X"].version = "0"
+    saveState(statePath(root), st)
+    check runUpdate(root, m, net.http, 10, Options())[0].action == aUpdated
+    check expectManifestError("{\"items\":[{\"name\":\"x\",\"type\":\"url\",\"url\":\"https://e.com/a\"," &
+      "\"version\":\"1\",\"path\":\"a\",\"check_every_hours\":9223372036854775807}]}", "check_every_hours")
+
+  test "a changed expected hash triggers a reinstall even at the same version":
+    discard runUpdate(root, manifestOf(urlItem("X", "x.iso", "x")), net.http, 1, Options())
+    net.files["https://e.com/X.iso"] = "fixed"
+    let res = runUpdate(root, manifestOf(urlItem("X", "x.iso", "fixed")), net.http, 2, Options())
+    check res[0].action == aUpdated
+    check readFile(root / "x.iso") == "fixed"
+
+  test "paths inside the tool's own folder are refused":
+    check expectManifestError("{\"items\":[" & urlItem("X", ".toolkit-updater/manifest.json", "x") & "]}",
+                        "relative")
+    check expectManifestError("{\"items\":[" & urlItem("X", "./.TOOLKIT-UPDATER", "x", key = "dir") & "]}",
+                        "relative")
+
+  test "an empty GitHub digest falls back to the checksum asset":
+    let m = parseManifest("""{"items":[{"name":"T","type":"github_release","repo":"o/t",
+      "asset":"t.iso","checksum_asset":"SUMS","path":"t.iso","allow_unverified":true}]}""")
+    net.texts[githubApiUrl("o/t")] = $(%*{"tag_name": "v1", "assets": [
+      {"name": "t.iso", "browser_download_url": "https://dl/t.iso", "digest": "sha256:"},
+      {"name": "SUMS", "browser_download_url": "https://dl/SUMS"}]})
+    net.texts["https://dl/SUMS"] = sha256Of("real") & "  t.iso\n"
+    net.files["https://dl/t.iso"] = "tampered"
+    let res = runUpdate(root, m, net.http, 1, Options())
+    check res[0].action == aFailed
+    check "checksum mismatch" in res[0].message
+
+  test "plain http needs a pinned sha256 and never fetches checksums":
+    check expectManifestError("""{"items":[{"name":"x","type":"url","url":"http://e.com/a.iso",
+      "version":"1","path":"a","allow_unverified":true}]}""", "https")
+    check expectManifestError("""{"items":[{"name":"x","type":"url","url":"https://e.com/a.iso",
+      "version":"1","path":"a","checksum_url":"http://e.com/SUMS"}]}""", "https")
+    discard parseManifest("{\"items\":[{\"name\":\"x\",\"type\":\"url\",\"url\":\"http://e.com/a.iso\"," &
+      "\"version\":\"1\",\"path\":\"a\",\"sha256\":\"" & sha256Of("a") & "\"}]}")
+
+  test "very long item names still get a valid cache file name":
+    let name = "N".repeat(400)
+    net.files["https://e.com/" & name & ".iso"] = "x"
+    check runUpdate(root, manifestOf(urlItem(name, "n.iso", "x")), net.http, 1, Options())[0].action == aUpdated
+
+  test "the GitHub token only goes to https://api.github.com":
+    check apiHeaders("https://api.github.com/repos/a/b/releases/latest", "T").hasKey("Authorization")
+    check not apiHeaders("http://api.github.com/repos/a/b", "T").hasKey("Authorization")
+    check not apiHeaders("https://example.com/SUMS", "T").hasKey("Authorization")
+    check not apiHeaders("https://api.github.com/x", "").hasKey("Authorization")
+
+  test "CLI: a damaged state file is a clean error, not a crash":
+    writeFile(manifestPath(root), "{\"items\":[" & urlItem("X", "x.iso", "x") & "]}")
+    writeFile(statePath(root), "[1]")
+    for cmd in ["check", "update", "verify"]:
+      check cli.run(@[cmd, "--root:" & root]) == 2
+
+  test "CLI: verify --only with an unknown name fails":
+    writeFile(manifestPath(root), "{\"items\":[" & urlItem("X", "x.iso", "x") & "]}")
+    check cli.run(@["verify", "--root:" & root, "--only:Nope"]) == 2
