@@ -28,6 +28,14 @@ proc serve(server: Socket) {.thread.} =
                  "Content-Length: 21\r\n\r\n301 Moved Permanently"
         of "/ftp": # redirect to a non-http scheme
           resp = "HTTP/1.1 302 Found\r\nLocation: ftp://127.0.0.1/x\r\nContent-Length: 0\r\n\r\n"
+        of "/huge": # 96 MB sent in 1 MB pieces, to check memory stays flat
+          client.send("HTTP/1.1 200 OK\r\nContent-Length: " & $(96 * 1024 * 1024) & "\r\n\r\n")
+          if not head:
+            let piece = "y".repeat(1024 * 1024)
+            for _ in 0 ..< 96: client.send(piece)
+          continue
+        of "/partial": # 206 to a request that asked for no range
+          resp = "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\n" & (if head: "" else: "part")
         of "/big": # several MB, to check the body streams in many chunks
           let body = "x".repeat(8 * 1024 * 1024)
           resp = "HTTP/1.1 200 OK\r\nContent-Length: " & $body.len & "\r\n\r\n" &
@@ -81,6 +89,22 @@ suite "downloads":
   test "downloads refuse redirects to other schemes":
     expect HttpRequestError:
       newHttp().download(base & "/ftp", dest)
+    check not fileExists(dest)
+
+  test "large downloads stream to disk instead of memory":
+    proc peakKb(): int =
+      for line in lines("/proc/self/status"):
+        if line.startsWith("VmHWM:"): return parseInt(line.splitWhitespace[1])
+    let before = peakKb()
+    newHttp().download(base & "/huge", dest)
+    check getFileSize(dest) == 96 * 1024 * 1024
+    let grown = peakKb() - before
+    checkpoint "peak memory grew by " & $grown & " KiB"
+    check grown < 32 * 1024
+
+  test "only a 200 is saved":
+    expect HttpRequestError:
+      newHttp().download(base & "/partial", dest)
     check not fileExists(dest)
 
   test "large bodies stream completely without piling up timers":

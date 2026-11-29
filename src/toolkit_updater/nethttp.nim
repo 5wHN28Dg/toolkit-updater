@@ -56,15 +56,23 @@ proc downloadTo*(url, dest: string) =
             " to a " & parseUri(next).scheme & ": address")
         current = next
         continue
-      if not resp.code.is2xx:
+      if resp.code != Http200:
         raise newException(HttpRequestError, host & ": " & resp.status)
-      var f = open(dest, fmWrite)
-      defer: f.close()
-      while true:
-        let (hasData, data) = await(resp.bodyStream.read(), readTimeout,
-                                    "downloading from " & host)
-        if not hasData: break
-        f.write(data)
+      # The async client can't stream a body to disk with back-pressure (it
+      # reads ahead into memory), so fetch the final address again with the
+      # blocking client, which streams. Redirects are off: a changed answer
+      # can't be saved as the file, and the size must match.
+      let expected = resp.headers.getOrDefault("content-length")
+      try: client.close() except CatchableError: discard
+      let fetch = newHttpClient(userAgent = userAgent, maxRedirects = 0,
+                                timeout = readTimeout)
+      try:
+        fetch.downloadFile(current, dest)
+      finally:
+        try: fetch.close() except CatchableError: discard
+      if expected.len > 0 and $getFileSize(dest) != expected:
+        raise newException(HttpRequestError, "download from " & host &
+          " has the wrong size (expected " & expected & " bytes)")
       return
     finally:
       # Closing a TLS connection can itself fail (e.g. after a reset); that
