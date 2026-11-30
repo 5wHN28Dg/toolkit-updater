@@ -164,3 +164,12 @@ reinstalls it on the next run, even without a new version.
 Adapters for distro ISO channels (for example "latest Ubuntu LTS") and Windows
 ISOs, archive formats other than zip, parallel downloads, GPG signature
 checks, and cleaning up files that are no longer in the manifest.
+
+## License
+
+Copyright (C) 2026 Hashim
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See [LICENSE](LICENSE) for the full text.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 ## The real download code against a local server that redirects on the same
 ## host, the way SourceForge does.
 

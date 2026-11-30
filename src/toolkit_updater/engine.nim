@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 ## The update engine: for each item, ask its source what is newest, and if it
 ## differs from what is installed, download into the cache, verify, and move it
 ## into place. A file is only ever replaced by a fully downloaded, verified one.

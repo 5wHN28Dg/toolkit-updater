@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 ## What is installed on the drive right now. Lives on the drive itself, so any
 ## machine the drive is plugged into sees the same state.
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 ## toolkit-updater: keeps the tools and ISOs on a USB toolkit drive up to date
 ## from a manifest stored on the drive itself.
 

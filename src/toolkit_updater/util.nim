@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 ## Small pure helpers: glob matching, hashing, checksum-file parsing.
 
 import std/[os, sequtils, strutils, uri]
