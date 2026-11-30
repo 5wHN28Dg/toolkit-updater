@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 ## Source adapters: each one turns a manifest item into "the newest version,
 ## where to download it, and what its SHA-256 should be". Network access goes
 ## through `Http` so tests can swap in a fake.

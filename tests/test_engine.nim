@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 import std/[unittest, os, tables, json, strutils, sequtils]
 import toolkit_updater/[manifest, engine, adapters, state, util]
 

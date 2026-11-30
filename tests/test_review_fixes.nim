@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 ## Regression tests for problems found in review of the first version.
 
 import std/[unittest, os, tables, json, strutils, httpclient]

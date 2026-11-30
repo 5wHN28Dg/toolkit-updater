@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 ## Archive unpacking, extra checksum-file layouts, and items tracked by content.
 
 import std/[unittest, os, osproc, tables, strutils, sequtils, json]

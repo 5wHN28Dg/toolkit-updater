@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 ## Unpacking verified zip downloads. Every entry path is checked before
 ## anything is written, so an archive can't place files outside the folder
 ## it is unpacked into.

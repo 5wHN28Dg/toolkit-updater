@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 ## The manifest: the single list of everything the toolkit drive should hold.
 
 import std/[json, os, sets, strutils, unicode]

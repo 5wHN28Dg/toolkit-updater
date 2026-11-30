@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 ## The real network implementation of `Http`.
 
 import std/[httpclient, os, osproc, streams, strutils, uri]
