@@ -414,3 +414,39 @@ suite "fingerprint format":
     st["R"].lastChecked = 10
     saveState(statePath(root), st)
     check runUpdate(root, m, net.http, 20, Options())[0].action == aSkipped
+
+suite "adopting files already in place":
+  setup:
+    let root = getTempDir() / "toolkit-updater-adopt-" & $getCurrentProcessId()
+    removeDir(root)
+    createDir(root / dataDirName)
+    let net = FakeNet()
+  teardown:
+    removeDir(root)
+
+  test "a file that already is the verified version is adopted without downloading":
+    createDir(root / "isos")
+    writeFile(root / "isos/X.iso", "x")
+    let res = runUpdate(root, manifestOf(urlItem("X", "isos", "x", key = "dir")), net.http, 1, Options())
+    check res[0].action == aUpdated
+    check "adopted" in res[0].message
+    check readFile(root / "isos/X.iso") == "x"
+    check loadState(statePath(root))["X"].file == "isos/X.iso"
+    check verifyInstalled(root, manifestOf(urlItem("X", "isos", "x", key = "dir")))[0].ok
+
+  test "a different file at the target is downloaded over as before":
+    createDir(root / "isos")
+    writeFile(root / "isos/X.iso", "old")
+    net.files["https://e.com/X.iso"] = "x"
+    let res = runUpdate(root, manifestOf(urlItem("X", "isos", "x", key = "dir")), net.http, 1, Options())
+    check res[0].action == aUpdated
+    check "adopted" notin res[0].message
+    check readFile(root / "isos/X.iso") == "x"
+
+  test "nothing is adopted without a known hash":
+    createDir(root / "isos")
+    writeFile(root / "isos/X.iso", "x")
+    let m = parseManifest("""{"items":[{"name":"X","type":"url","url":"https://e.com/X.iso",
+      "version":"1","dir":"isos","allow_unverified":true}]}""")
+    net.files["https://e.com/X.iso"] = "x"
+    check "adopted" notin runUpdate(root, m, net.http, 1, Options())[0].message

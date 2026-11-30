@@ -358,6 +358,19 @@ proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
              http: Http, unpacker: Unpacker, now: int64): Outcome =
   let rel = targetFile(item, r)
   if rel.len > 0: checkOwner(root, st, m, item, rel)
+  # A file already at the target that is byte-for-byte the verified upstream
+  # download (e.g. one the owner put there by hand) is adopted as installed
+  # instead of being downloaded again.
+  let existing = root / rel
+  if item.extract.len == 0 and rel.len > 0 and r.sha256.len > 0 and
+      fileExists(existing) and not symlinkExists(existing) and
+      not throughSymlink(root, rel) and sha256File(existing) == r.sha256:
+    let cur = st.getOrDefault(item.name)
+    st[item.name] = ItemState(version: r.version, sha256: r.sha256, sourceSha256: r.sha256,
+                              file: rel, spec: specOf(item), lastChecked: now)
+    return Outcome(name: item.name, action: aUpdated, fromVersion: cur.version,
+                   toVersion: r.version,
+                   message: "the file already there is this version; adopted it")
   let base = cacheDir(root) / cacheBase(item.name)
   let part = base & ".part"
   let single = base & ".one"
