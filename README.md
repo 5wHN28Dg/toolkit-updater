@@ -65,7 +65,9 @@ deleted, but only if this tool installed it, it's in the same folder, its
 contents are still exactly what was installed, and no other item claims it.
 If you move an item to another folder, the old copy stays where it was.
 
-The first install overwrites any file already at the target path. Paths are
+An install overwrites any file already at the target path, unless that file
+already is the verified upstream version (same SHA-256): then it is adopted
+as installed without downloading (`check` still lists it as an update). Paths are
 relative to `--root`, can't escape it, can't point into `.toolkit-updater/`,
 and no part of them may end in a dot or space (Windows and exFAT drop those,
 so two spellings would name one file). Letter case is ignored when comparing

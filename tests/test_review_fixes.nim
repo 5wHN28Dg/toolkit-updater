@@ -414,3 +414,62 @@ suite "fingerprint format":
     st["R"].lastChecked = 10
     saveState(statePath(root), st)
     check runUpdate(root, m, net.http, 20, Options())[0].action == aSkipped
+
+suite "adopting files already in place":
+  setup:
+    let root = getTempDir() / "toolkit-updater-adopt-" & $getCurrentProcessId()
+    removeDir(root)
+    createDir(root / dataDirName)
+    let net = FakeNet()
+  teardown:
+    removeDir(root)
+
+  test "a file that already is the verified version is adopted without downloading":
+    createDir(root / "isos")
+    writeFile(root / "isos/X.iso", "x")
+    let res = runUpdate(root, manifestOf(urlItem("X", "isos", "x", key = "dir")), net.http, 1, Options())
+    check res[0].action == aUpdated
+    check "adopted" in res[0].message
+    check readFile(root / "isos/X.iso") == "x"
+    check loadState(statePath(root))["X"].file == "isos/X.iso"
+    check verifyInstalled(root, manifestOf(urlItem("X", "isos", "x", key = "dir")))[0].ok
+
+  test "a different file at the target is downloaded over as before":
+    createDir(root / "isos")
+    writeFile(root / "isos/X.iso", "old")
+    net.files["https://e.com/X.iso"] = "x"
+    let res = runUpdate(root, manifestOf(urlItem("X", "isos", "x", key = "dir")), net.http, 1, Options())
+    check res[0].action == aUpdated
+    check "adopted" notin res[0].message
+    check readFile(root / "isos/X.iso") == "x"
+
+  test "nothing is adopted without a known hash":
+    createDir(root / "isos")
+    writeFile(root / "isos/X.iso", "x")
+    let m = parseManifest("""{"items":[{"name":"X","type":"url","url":"https://e.com/X.iso",
+      "version":"1","dir":"isos","allow_unverified":true}]}""")
+    net.files["https://e.com/X.iso"] = "x"
+    check "adopted" notin runUpdate(root, m, net.http, 1, Options())[0].message
+
+  test "adopting a new version still removes the previous one":
+    net.files["https://e.com/tool-1.iso"] = "v1"
+    proc m(v: string): Manifest =
+      parseManifest("{\"items\":[{\"name\":\"T\",\"type\":\"url\",\"url\":\"https://e.com/tool-" & v &
+        ".iso\",\"version\":\"" & v & "\",\"dir\":\"isos\",\"sha256\":\"" & sha256Of("v" & v) & "\"}]}")
+    check runUpdate(root, m("1"), net.http, 1, Options())[0].action == aUpdated
+    writeFile(root / "isos/tool-2.iso", "v2") # placed by hand
+    let res = runUpdate(root, m("2"), net.http, 2, Options())
+    check "adopted" in res[0].message
+    check not fileExists(root / "isos/tool-1.iso")
+
+  test "items without a version are never adopted, and stay up to date":
+    net.texts["https://e.com/SUMS"] = sha256Of("c") & "  C.zip\n"
+    net.files["https://e.com/C.zip"] = "c"
+    let m = parseManifest("""{"items":[{"name":"C","type":"url","url":"https://e.com/C.zip",
+      "checksum_url":"https://e.com/SUMS","dir":"isos"}]}""")
+    check runUpdate(root, m, net.http, 1, Options())[0].action == aUpdated
+    let v = loadState(statePath(root))["C"].version
+    check v.len > 0
+    let res = runUpdate(root, m, net.http, 2, Options())
+    check res[0].action == aUpToDate
+    check loadState(statePath(root))["C"].version == v

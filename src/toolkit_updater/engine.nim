@@ -109,6 +109,25 @@ proc checkOwner(root: string, st: State, m: Manifest, item: Item, rel: string) =
       "\" (to move a file between items, give the other item a new path first " &
       "and run update, then this one)")
 
+proc removePrevious(root: string, m: Manifest, item: Item, st: State, old: ItemState,
+                    rel: string, notes: var seq[string]) =
+  ## After `item` was installed at `rel`, remove the file its previous version
+  ## left, if that is safe.
+  let dest = root / rel
+  # Remove the previous file only if this tool installed it, it sits in
+  # the same folder under a different name (tool-1.2.iso -> tool-1.3.iso),
+  # it is still exactly what was installed, and no other item claims it.
+  let oldPath = root / old.file
+  if old.file.len > 0 and not samePath(old.file, rel) and isSafeRelative(old.file) and
+      samePath(parentDir(normRel(old.file)), parentDir(rel)) and
+      ownerOf(root, st, m, old.file, item.name, installing = false).len == 0 and
+      fileExists(oldPath) and not isSameFile(oldPath, dest) and
+      sha256File(oldPath) == old.sha256:
+    try:
+      removeFile(oldPath)
+    except OSError as e:
+      notes.add "could not remove previous version " & old.file & ": " & e.msg
+
 proc placeFile(root: string, m: Manifest, item: Item, st: var State, src, rel,
                version, sourceHash: string, now: int64, notes: var seq[string]) =
   ## Moves a verified file from the cache to `rel`, records it, then removes
@@ -123,19 +142,7 @@ proc placeFile(root: string, m: Manifest, item: Item, st: var State, src, rel,
   # Record the new install first: it is in place whatever happens next.
   st[item.name] = ItemState(version: version, sha256: hash, sourceSha256: sourceHash,
                             file: rel, spec: specOf(item), lastChecked: now)
-  # Remove the previous file only if this tool installed it, it sits in
-  # the same folder under a different name (tool-1.2.iso -> tool-1.3.iso),
-  # it is still exactly what was installed, and no other item claims it.
-  let oldPath = root / old.file
-  if old.file.len > 0 and not samePath(old.file, rel) and isSafeRelative(old.file) and
-      samePath(parentDir(normRel(old.file)), parentDir(rel)) and
-      ownerOf(root, st, m, old.file, item.name, installing = false).len == 0 and
-      fileExists(oldPath) and not isSameFile(oldPath, dest) and
-      sha256File(oldPath) == old.sha256:
-    try:
-      removeFile(oldPath)
-    except OSError as e:
-      notes.add "could not remove previous version " & old.file & ": " & e.msg
+  removePrevious(root, m, item, st, old, rel, notes)
 
 proc throughSymlink(root, rel: string): bool =
   ## True when any part of root/rel below the root is a symbolic link.
@@ -358,6 +365,21 @@ proc install(root: string, m: Manifest, item: Item, r: Resolved, st: var State,
              http: Http, unpacker: Unpacker, now: int64): Outcome =
   let rel = targetFile(item, r)
   if rel.len > 0: checkOwner(root, st, m, item, rel)
+  # A file already at the target that is byte-for-byte the verified upstream
+  # download (e.g. one the owner put there by hand) is adopted as installed
+  # instead of being downloaded again.
+  let existing = root / rel
+  if item.extract.len == 0 and not isContentTracked(item) and rel.len > 0 and
+      r.sha256.len > 0 and
+      fileExists(existing) and not symlinkExists(existing) and
+      not throughSymlink(root, rel) and sha256File(existing) == r.sha256:
+    let cur = st.getOrDefault(item.name)
+    st[item.name] = ItemState(version: r.version, sha256: r.sha256, sourceSha256: r.sha256,
+                              file: rel, spec: specOf(item), lastChecked: now)
+    var notes = @["the file already there is this version; adopted it"]
+    removePrevious(root, m, item, st, cur, rel, notes)
+    return Outcome(name: item.name, action: aUpdated, fromVersion: cur.version,
+                   toVersion: r.version, message: notes.join("; "))
   let base = cacheDir(root) / cacheBase(item.name)
   let part = base & ".part"
   let single = base & ".one"
